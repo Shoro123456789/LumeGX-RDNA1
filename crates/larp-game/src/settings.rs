@@ -90,6 +90,8 @@ pub enum Target {
     /// The notice in play that shaders are being compiled (`larp_gpu::pipeline::notice`): 0 off,
     /// 1 while the picture waits for one, 2 also while they are compiled in the background.
     ShaderNotice,
+    /// MVFG's pictures turned on with the mouse's newest motion (`larp_gpu::latecam`): 0 off, 1 to 3 how far.
+    CameraReprojection,
     /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
     Lighting,
 }
@@ -107,7 +109,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 | Target::RealFrameCap => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -151,6 +153,7 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::ShaderNotice
+            | Target::CameraReprojection
             | Target::Lighting => false,
         }
     }
@@ -853,6 +856,17 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    // The layer's own; first of the menu's "Quality" under "Advanced", until it is known how it does on players' PCs.
+    Setting {
+        key: "camera_reprojection",
+        page: Page::Untested,
+        label: "Camera reprojection (MVFG)",
+        about: "Turns each picture frame generation shows with the mouse's newest motion, so looking around feels quicker. The mouse only, not the pad. Needs MVFG at Auto or a step such as 1.5x. The higher, the quicker it feels in fast turns, and the more the picture's edges are stretched there.",
+        target: Target::CameraReprojection,
+        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+        env: Some("LARP_CAMERA_REPROJECTION"),
     },
     untested("desired_fps", "Desired frame rate", "The game stores this target separately from the frame rate cap. No game code was found that uses this setting.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "How sharp and detailed shadows from the sun are, such as those of buildings, trees and people.", 0x4a0, Kind::I32, QUALITY, When::Reset),

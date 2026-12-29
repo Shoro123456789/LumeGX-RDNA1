@@ -90,6 +90,8 @@ pub(crate) struct Phases {
     n: usize,
     /// The last is the title's own picture.
     own: bool,
+    /// The time the frame stands for, ms: its pictures and the next one's come at even steps if it is shown for so long.
+    long: f32,
 }
 
 impl Phases {
@@ -100,6 +102,16 @@ impl Phases {
     /// Those to generate.
     pub(crate) fn generated(&self) -> &[f32] {
         &self.at[..self.n - usize::from(self.own)]
+    }
+
+    pub(crate) fn long(&self) -> Duration {
+        Duration::from_secs_f64(f64::from(self.long) / 1e3)
+    }
+
+    /// The same, the title's own picture made too where it is among them: turned on with the mouse ([`crate::latecam`]) it
+    /// is another than the title drew.
+    pub(crate) fn all_made(self) -> Phases {
+        Phases { own: false, ..self }
     }
 
     pub(crate) fn at(&self, k: u32) -> f64 {
@@ -172,7 +184,7 @@ impl Steps {
             times = 1.0;
             self.owed = (self.owed + 0.05).min(1.0);
         }
-        let mut phases = Phases::default();
+        let mut phases = Phases { long: frame as f32, ..Phases::default() };
         // (Also one due just after the title's own is that one: made in the next frame it would be the same picture again.)
         let early = times * (1.0 - OWN);
         // (Not so far back that the next is the picture before it over again.)

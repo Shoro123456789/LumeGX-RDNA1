@@ -3,6 +3,13 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Frame generation
+
+#### Added
+- **To try: camera reprojection for MVFG** (`F10` → Advanced → Quality, off; `LARP_CAMERA_REPROJECTION=medium`). Each picture is drawn from where the mouse has turned the camera by then, so looking around should feel quicker at a low frame rate. It needs MVFG at Auto or a step such as 1.5x, and does nothing for a pad. It rests where the camera is not the mouse's to turn: cutscenes, menus, the map and the weapon wheel. Low, medium and high say how far: higher feels quicker in fast turns and stretches the picture's edges more.
+
 ## [1.0.17] - 2026-12-28
 
 ### Stability

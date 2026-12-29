@@ -37,7 +37,7 @@ cbuffer Constants : register(b0)
     float2 jitA;    // A's
     // F_CAMERA: from one frame's clip space (no jitter) to another's: of x, y and w what each takes of a row vector.
     float4 cam[3];     // pass 1: B's to A's; pass 6: that at time t to A's
-    float4 camAt[3];   // passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
+    float4 camAt[3];   // pass 1: its first number how far off what the camera goes round is, where that is known (else 0); passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
                        // something (the player), so the way between is an arc
     float4 camOld[3];  // F_OLDER: A's to that of the frame before A
     uint bars;      // the title's black bars: rows at the top, and as many at the bottom, of A (the low half) and of B
@@ -69,6 +69,7 @@ bool barred(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
 #define F_NOFLICK 262144u  // the title's vectors are never taken for lost in a hard turn
 #define F_NOWIDE 1048576u  // nor does a texel of A cover more than itself come nearer,
 #define F_NOWHEEL 4194304u // nor a wheel before the road by both frames
+#define F_LATE 8388608u    // camAt (cam in pass 6 too) leads to a camera turned on from that at time t
 #define F_PANES 524288u    // a pane of glass is looked for, and what lies on it moves with it
 #define F_ROAD 2097152u    // light and shadow on the road go by its look about a place and its colours
 #define F_CROSS 131072u // LENS: frames A and B are without the scope's cross; B's alpha is how much of the picture it lets through
@@ -115,6 +116,8 @@ uint lens_at() { return bright(uint2(0u, 0u)) + 4u * blocks(osz, 8u); }
 // Behind that where the middle of the scope's cross is in A (0) and in B (1), and whether it was found in both (PASS 12).
 uint cross_at(uint of) { return lens_at() + 1u + 2u * of; }
 uint crossed() { return lens_at() + 5u; }
+// cam as PASS 1 has it, B's to A's: 12.
+uint whole_way(uint i) { return lens_at() + 6u + i; }
 #ifdef LENS
 static const float lens = asfloat(keys[lens_at()]);
 #define jit (lens * jit)
@@ -240,10 +243,25 @@ float2 place(float3 v, uint2 of) { return (v.xy / v.z * 0.5 + 0.5) * float2(of);
 
 // What the camera follows (the player, their limbs): it moves far less on the screen than what is far away. `m`: cam.
 bool follows(float4 m[3], float2 u, float2 own) { return length(own) < 0.5 * length(by_camera(m, u, 0.0, rsz, rsz).xy - u); }
+// The same over the whole way to A, `own` too. (F_LATE: what is turned on from time t says nothing of how the camera went.)
+bool follows_whole(float2 u, float2 own)
+{
+    float4 m[3];
+    [unroll] for (uint i = 0u; i < 3u; ++i)
+        m[i] = asfloat(uint4(keys[whole_way(i * 4u)], keys[whole_way(i * 4u + 1u)], keys[whole_way(i * 4u + 2u)], keys[whole_way(i * 4u + 3u)]));
+    return follows(m, u, own);
+}
 // How much farther what moves by itself was in A. A depth read off beside an outline is a hand's breadth out, in a flick
 // several pixels, of each texel another way (shreds of hair and arms): of a player who turned with the camera, as far as now.
 // `m`: B's to that at time t.
-bool goes_along(float4 m[3], float2 u, float4 v) { return v.w > 0.0 && keys[turns_too()] != 0u && follows(m, u, (1.0 - t) * v.xy); }
+bool goes_along(float4 m[3], float2 u, float4 v)
+{
+    if (v.w <= 0.0 || keys[turns_too()] == 0u)
+        return false;
+    [branch] if ((flags & F_LATE) != 0u)
+        return follows_whole(u, v.xy);
+    return follows(m, u, (1.0 - t) * v.xy);
+}
 float k_then(float4 m[3], float2 u, float4 v) { return goes_along(m, u, v) ? 1.0 : v.w; }
 // Where such a thing is at time t, as `carried`: it keeps its place before the camera, on whatever arc the two go.
 float4 kept(float2 u, float d, float2 m) { return float4(u + (1.0 - t) * m, meters(d), meters(d)); }
@@ -254,6 +272,9 @@ float4 kept(float2 u, float d, float2 m) { return float4(u + (1.0 - t) * m, mete
 void bent(float4 toT[3], float2 u, float d, float2 m, inout float4 to)
 {
     const float2 a = u + m;
+    // (The curve is one on the screen, which the camera turned on leaves behind: only for what keeps its place there.)
+    if ((flags & F_LATE) != 0u && !(keys[turns_too()] != 0u && follows_whole(u, m)))
+        return;
     if (any(a < 0.0) || any(a >= float2(rszA)) || (flags & F_OLDER) == 0u || (flags & F_CURVE) == 0u && !follows(toT, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(toT, u, d, rsz, rsz).xy - u)))
         return;
     const float zA = meters(rzA(texA(a)));
@@ -450,6 +471,8 @@ groupshared float seen_[SIZES];
     const int2 o = int2(id.xy);
     if (all(id.xy == 0u))
     {
+        [unroll] for (uint c = 0u; c < 12u; ++c)
+            keys[whole_way(c)] = asuint(cam[c / 4u][c % 4u]);
         // Do the camera's matrices say what the title's own motion vectors say, over most of the picture?
         uint seen = 0u, same = 0u, fit = 0u;
         for (uint i = 0u; i < 144u && (flags & F_CAMERA) != 0u; ++i)
@@ -471,14 +494,17 @@ groupshared float seen_[SIZES];
         const float2 middle = float2(rsz) * 0.5;
         const float turn = length(by_camera(cam, middle, 0.0, rsz, rsz).xy - middle);
         const float travel = abs(cam[2].z) * min(nearp, farp);
-        const bool pivot = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
+        // (What the camera goes round is itself on its way, a player who walks: in one frame that looks like another distance.)
+        const float known = camAt[0].x;
+        const bool pivot = known > 0.0 ? known < 4.0 : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
         const bool lost = (flags & F_NOFLICK) == 0u && same * 6u < seen && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
         // (2: the two frames show next to nothing in common.)
         keys[rsz.x * rsz.y] = (flags & F_CAMERA) != 0u && seen < 6u ? 2u : same * 2u > seen ? 1u : lost ? 3u : 0u;
         // Did the player turn with the camera, or go on facing the same way while it went around them? By which of the two
         // the ways of all the parts of them are more alike.
         uint with_it = 0u;
-        [branch] if ((flags & F_CAMERA) != 0u && turn > 0.04 * float(rsz.x))
+        // (F_LATE: in a slow turn too, as they would lag behind what is turned on.)
+        [branch] if ((flags & F_CAMERA) != 0u && turn > ((flags & F_LATE) != 0u ? 0.008 : 0.04) * float(rsz.x))
         {
             float n = 0.0;
             float3 w = float3(0.0, 0.0, 0.0), e = w, w2 = w, e2 = w;
@@ -503,7 +529,7 @@ groupshared float seen_[SIZES];
             with_it = n > 7.0 && dot(e2 - e * e / n, 1.0) < dot(w2 - w * w / n, 1.0) ? 1u : 0u;
         }
         // With no vectors, the distance the camera goes round.
-        const float around = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) / max(length(float2(cam[0].w, cam[1].w)), 1e-5);
+        const float around = known > 0.0 ? known : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) / max(length(float2(cam[0].w, cam[1].w)), 1e-5);
         keys[turns_too()] = lost && all(rsz == rszA) ? asuint(around) : with_it;
     }
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
@@ -899,7 +925,10 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
                     toT[i] = asfloat(uint4(keys[at_], keys[at_ + 1u], keys[at_ + 2u], keys[at_ + 3u]));
                 }
                 const float dB = farther(d, b.z);
-                const float4 x = carried(toT, camAt, uB, dB, u - uB, zA / zB);
+                float4 x = carried(toT, camAt, uB, dB, u - uB, zA / zB);
+                // (F_LATE: with a body that keeps its place before the camera; else a second arm stood beside it.)
+                if ((flags & F_LATE) != 0u && keys[turns_too()] != 0u && follows_whole(uB, u - uB))
+                    x = float4(uB + (1.0 - t) * (u - uB), lerp(zA, zB, t), zA);
                 const float2 p = x.xy;
                 v = float4((u - p) / max(t, 0.01), farther(d, x.z / zA), FROM_A);
                 at = float3(p, x.z / zA);
@@ -1030,6 +1059,31 @@ void carry_b(int2 o)
     [branch] if (ofA != 0u && inside && (keys[noted + (i >> 5)] >> (i & 31u) & 1u) != 0u)
         carry_a(o);
 #endif
+}
+#elif PASS == 14 // ---------------- spread: no made-up strip at the edges a camera turned on uncovers ----------------
+// Neither frame has what comes in there: it was the picture beside it, mirrored, a boat with two bows. What there is goes
+// out to the edge instead, wider the nearer to it, within a quarter of the picture or three times what there is not. frameA: the picture as made.
+// cam[0]: how far in what there is ends at the left and at the right, each as a line down the picture (at its top, and by
+// how much more a pixel farther down); cam[1]: at the top and at the bottom, along it.
+float inward(float from_edge, float ends, float size)
+{
+    ends = clamp(ends, 0.0, 0.2 * size);
+    if (ends < 0.5)
+        return 0.0;
+    const float k = saturate(1.0 - from_edge / clamp(3.0 * ends, 0.25 * size, 0.42 * size));
+    // (And a pixel and a half past the end, which is mixed.)
+    return (ends + 1.5) * k * k;
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= osz))
+        return;
+    const float2 size = float2(osz);
+    float2 q = float2(id.xy) + 0.5;
+    q.x += inward(q.x, cam[0].x + cam[0].y * q.y, size.x) - inward(size.x - q.x, cam[0].z + cam[0].w * q.y, size.x);
+    q.y += inward(q.y, cam[1].x + cam[1].y * q.x, size.y) - inward(size.y - q.y, cam[1].z + cam[1].w * q.x, size.y);
+    if (any(abs(q - float2(id.xy) - 0.5) > 0.01))
+        outImg[id.xy] = frameA.SampleLevel(linearClamp, q / size, 0.0);
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -1237,9 +1291,10 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
     keys[bright(id.xy) + 1u] = b_.r | b_.g << 10 | b_.b << 20 | (b.w > 0.0 ? 1u : 0u) << 30;
 }
 #else
-bool text_block(float2 q) { return (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 24 & 1u) != 0u; }
+// (F_LATE: of a camera that stood still until now all of the picture is unchanged, and none of it is to stay where it is.)
+bool text_block(float2 q) { return (flags & F_LATE) == 0u && (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 24 & 1u) != 0u; }
 // (Letters fill a good part of a block; of a far window that happens to look alike in both hardly a pixel is marked.)
-bool much_text(float2 q) { return (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 25 & 1u) != 0u; }
+bool much_text(float2 q) { return (flags & F_LATE) == 0u && (keys[standing(uint2(clamp(q, 0.0, float2(osz) - 1.0)))] >> 25 & 1u) != 0u; }
 bool text_at(int2 q)
 {
     const uint2 p = uint2(clamp(q, int2(0, 0), int2(osz) - 1)), in_ = p & 7u;
