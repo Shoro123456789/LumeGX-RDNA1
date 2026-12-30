@@ -611,6 +611,7 @@
     "status.turning_needs": "Wirkt gerade nicht: braucht „Kamera-Reprojektion (MVFG)“ und Frame-Erzeugung mit MVFG, auf Auto oder einer Stufe wie 1.5x.",
     "status.turning_needs_queue": "Wirkt gerade nicht: schalte „Eigene Warteschlange (Frame-Gen.)“ ein und starte das Spiel neu.",
     "status.turning_rate": "Bis zu {0} Bilder pro Sekunde beim Drehen, auf einem Monitor mit {1} Hz.",
+    "status.turning_rests": "Pausiert: die Grafikkarte ist ausgelastet, mehr Bilder kämen ungleichmäßig. Es geht von selbst weiter, sobald Platz ist.",
     "status.turning_too_low": "Wirkt gerade nicht: {0} Bilder pro Sekunde sind nicht mehr als die {1} der Frame-Erzeugung. Stelle es höher.",
     "status.light_failed": "Die Shader dafür konnten nicht erstellt werden; die andere Beleuchtung bleibt.",
     "status.light_left_out": "Derzeit ohne Wirkung: LARP_SCREEN_PROBES oder LARP_SCREEN_PROBES_TRACE ist von Hand gesetzt und schaltet beide Lichter aus.",

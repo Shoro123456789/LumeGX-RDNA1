@@ -611,6 +611,7 @@
     "status.turning_needs": "Does nothing now: it needs “Camera reprojection (MVFG)”, and frame generation by MVFG at Auto or a step such as 1.5x.",
     "status.turning_needs_queue": "Does nothing now: turn on “Separate queue for frame generation” and restart the game.",
     "status.turning_rate": "Up to {0} pictures a second while you turn, on a {1} Hz screen.",
+    "status.turning_rests": "Resting: the graphics card is full, and more pictures would come unevenly. It goes on by itself once there is room.",
     "status.turning_too_low": "Does nothing now: {0} pictures a second are no more than frame generation’s {1}. Set it higher.",
     "status.light_failed": "Its shaders could not be made; the other lighting stays.",
     "status.light_left_out": "No effect now: LARP_SCREEN_PROBES or LARP_SCREEN_PROBES_TRACE is set by hand and turns both lights off.",

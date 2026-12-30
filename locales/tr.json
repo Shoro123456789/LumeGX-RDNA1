@@ -611,6 +611,7 @@
     "status.turning_needs": "Şu anda etkisiz: “Kamera yeniden yansıtma (MVFG)” ve Auto ya da 1.5x gibi bir adımda MVFG ile kare üretimi gerekir.",
     "status.turning_needs_queue": "Şu anda etkisiz: “Kare üretimi için ayrı kuyruk” seçeneğini aç ve oyunu yeniden başlat.",
     "status.turning_rate": "Dönerken saniyede en çok {0} görüntü, {1} Hz ekranda.",
+    "status.turning_rests": "Beklemede: ekran kartı tam dolu, daha fazla görüntü düzensiz gelirdi. Yer açılınca kendiliğinden devam eder.",
     "status.turning_too_low": "Şu anda etkisiz: saniyede {0} görüntü, kare üretiminin {1} görüntüsünden fazla değil. Daha yükseğe ayarla.",
     "status.light_failed": "Shader'ları oluşturulamadı; diğer aydınlatma kalır.",
     "status.light_left_out": "Şu anda etkisi yok: LARP_SCREEN_PROBES veya LARP_SCREEN_PROBES_TRACE elle ayarlanmış ve iki ışığı da kapatıyor.",

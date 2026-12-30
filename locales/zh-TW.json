@@ -611,6 +611,7 @@
     "status.turning_needs": "目前不起作用：需要「鏡頭重投影 (MVFG)」，以及使用 MVFG 的幀生成（自動，或 1.5x 之類的檔位）。",
     "status.turning_needs_queue": "目前不起作用：請開啟「幀生成使用單獨佇列」並重新啟動遊戲。",
     "status.turning_rate": "轉動時每秒最多 {0} 張畫面，螢幕為 {1} Hz。",
+    "status.turning_rests": "暫停中：顯示卡已滿載，更多畫面會不均勻。有餘裕時會自動恢復。",
     "status.turning_too_low": "目前不起作用：每秒 {0} 張並不多於幀生成的 {1} 張。請調高。",
     "status.light_failed": "無法建立其著色器，保留另一種光照。",
     "status.light_left_out": "目前無效：手動設定的 LARP_SCREEN_PROBES 或 LARP_SCREEN_PROBES_TRACE 關閉了兩種光照。",

@@ -611,6 +611,7 @@
     "status.turning_needs": "Não faz nada agora: precisa de “Reprojeção de câmera (MVFG)” e da geração de quadros pelo MVFG, em Auto ou um passo como 1.5x.",
     "status.turning_needs_queue": "Não faz nada agora: ative “Fila separada para a geração” e reinicie o jogo.",
     "status.turning_rate": "Até {0} imagens por segundo ao girar, em uma tela de {1} Hz.",
+    "status.turning_rests": "Em pausa: a placa de vídeo está no limite e mais imagens viriam de forma irregular. Volta sozinho quando houver folga.",
     "status.turning_too_low": "Não faz nada agora: {0} imagens por segundo não passam das {1} da geração de quadros. Aumente o valor.",
     "status.light_failed": "Não foi possível criar os shaders dela; a outra iluminação continua.",
     "status.light_left_out": "Sem efeito agora: LARP_SCREEN_PROBES ou LARP_SCREEN_PROBES_TRACE foi definida à mão e desliga as duas luzes.",

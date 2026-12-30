@@ -611,6 +611,7 @@
     "status.turning_needs": "Teraz nie działa: wymaga „Reprojekcja kamery (MVFG)” i generowania klatek przez MVFG, na Auto lub kroku takim jak 1.5x.",
     "status.turning_needs_queue": "Teraz nie działa: włącz „Osobna kolejka generowania klatek” i uruchom grę ponownie.",
     "status.turning_rate": "Do {0} obrazów na sekundę podczas obrotu, na ekranie {1} Hz.",
+    "status.turning_rests": "Wstrzymane: karta graficzna jest w pełni obciążona, a kolejne obrazy byłyby nierówne. Wznowi się samo, gdy będzie zapas.",
     "status.turning_too_low": "Teraz nie działa: {0} obrazów na sekundę to nie więcej niż {1} z generowania klatek. Ustaw wyżej.",
     "status.light_failed": "Nie udało się utworzyć shaderów; pozostaje drugie oświetlenie.",
     "status.light_left_out": "Teraz bez wpływu: ręcznie ustawiona zmienna LARP_SCREEN_PROBES lub LARP_SCREEN_PROBES_TRACE wyłącza oba oświetlenia.",

@@ -18,6 +18,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 type M4 = [[f64; 4]; 4];
 
@@ -206,35 +207,68 @@ impl Mouse {
     }
 }
 
-/// The time up to which the mouse's motion is shown. The title's presents come unevenly while its pictures are shown at
-/// even steps: this goes on evenly too.
+/// The time up to which the mouse's motion is shown: it goes on by just the time a frame's pictures are shown for, so that a
+/// turn looks as the hand made it.
+///
+/// It is not the newest motion, as far as the limit lets it. At 15 frames a second the title's camera is a seventh of a
+/// second behind the mouse: a turn of 20 degrees a second was at the limit, where the pictures' camera went ahead, stood,
+/// and went on with the title's own; people felt sick of it. So it is ahead of the title's camera by a time that hardly
+/// changes, one that keeps the fastest turns of the last while within the limit.
 #[derive(Default)]
 struct Clock {
+    /// Up to when it was shown; 0: not yet.
     at: f64,
-    /// When the last present was, and the time between them in the mean.
-    present: f64,
-    step: f64,
+    /// When the ticks of the title's frames begin, at even steps.
+    tick: f64,
+    /// From a tick to its frame's present, in the mean.
+    behind: f64,
+    /// Ahead of the title's camera by so much.
+    ahead: f64,
+    /// The fastest turn of the last while, radians a second.
+    fastest: f64,
+}
+
+/// What a frame is, for [`Clock::next`]; microseconds and radians.
+struct Step {
+    now: f64,
+    /// When its tick began, if that is known.
+    tick: Option<f64>,
+    /// How long its pictures are shown for.
+    long: f64,
+    /// How many frames the title's camera is behind what it was given.
+    late: f64,
+    /// How far the camera went in it, and whether the mouse stands.
+    went: f64,
+    stands: bool,
+    most: f64,
 }
 
 impl Clock {
-    /// The next present, at `now`: from and to when the mouse's motion is shown up to it. `held` says how much of a step
-    /// is to be gone at a time it is asked for.
-    fn next(&mut self, now: f64, held: impl Fn(f64) -> f64) -> [f64; 2] {
-        /// Behind the present: what one that comes early is taken from.
-        const BEHIND: f64 = 10_000.0;
-        let took = now - self.present;
-        self.present = now;
-        let from = if self.step == 0.0 || !(0.0..250_000.0).contains(&took) || now - self.at > 400_000.0 {
-            self.step = if (5_000.0..150_000.0).contains(&took) { took } else { 40_000.0 };
-            self.at = now - BEHIND;
-            return [self.at - self.step, self.at];
+    /// From and to when the mouse's motion is shown up to this frame.
+    fn next(&mut self, s: Step) -> [f64; 2] {
+        const SLOWEST: f64 = 1.05;
+        const FASTEST: f64 = 7.0;
+        let tick = s.tick.unwrap_or(s.now - self.behind);
+        let anew = self.at == 0.0 || (tick - self.tick - s.long).abs() > 250_000.0;
+        if anew {
+            self.tick = tick;
+            self.behind = s.now - tick;
+            self.fastest = self.fastest.max(2.6);
         } else {
-            self.at
-        };
-        self.step += (took.clamp(5_000.0, 150_000.0) - self.step) / 16.0;
-        let off = now - BEHIND - (from + self.step);
-        let on = self.step + (off * 0.12).clamp(-0.25 * self.step, 0.25 * self.step);
-        let to = (from + on * held(from + on)).min(now);
+            let next = self.tick + s.long;
+            // (While the mouse stands nobody sees it put right.)
+            let off = tick - next;
+            self.tick = next + if s.stands { 0.4 * off } else { (0.1 * off).clamp(-0.06 * s.long, 0.06 * s.long) };
+            self.behind += (s.now - tick - self.behind) / 16.0;
+        }
+        self.fastest = (self.fastest * (-s.long / 30e6).exp()).max(s.went / (s.long / 1e6)).clamp(SLOWEST, FASTEST);
+        // (The least limit is for a calm picture: hardly ahead at all. The larger ones are for a quick camera.)
+        let share = 0.3 + 0.7 * ((s.most.to_degrees() - 2.0) / 4.0).clamp(0.0, 1.0);
+        let ahead = (share * s.most / self.fastest * 1e6).min((self.behind - 10_000.0).max(0.0));
+        let by = if anew || s.stands { ahead - self.ahead } else { (ahead - self.ahead).clamp(-0.08 * s.long, 0.05 * s.long) };
+        self.ahead += by;
+        let to = (self.tick - s.late * s.long + self.ahead).min(s.now);
+        let from = if anew || s.stands { to - s.long } else { self.at.min(to) };
         self.at = to;
         [from, to]
     }
@@ -250,7 +284,8 @@ pub(crate) struct Lead {
     angles: [[f64; 2]; 2],
     /// The camera's angle up at the later frame.
     up: f64,
-    most: f64,
+    /// The most it is turned on by, at both.
+    most: [f64; 2],
 }
 
 impl Lead {
@@ -265,8 +300,8 @@ impl Lead {
         let mouse = self.mouse.at(mix(self.when[0], self.when[1]));
         let lead = [0, 1].map(|i| (mouse[i] - mix(self.given[0][i], self.given[1][i])) * mix(self.trust[0][i], self.trust[1][i]));
         // (Softly: at a hard end the camera would stand and start again.)
-        let (far, free) = (lead[0].hypot(lead[1]), self.most);
-        let by = if far > free { (free + 0.5 * self.most * ((far - free) / (0.5 * self.most)).tanh()) / far } else { 1.0 };
+        let (far, free) = (lead[0].hypot(lead[1]), mix(self.most[0], self.most[1]));
+        let by = if far > free { (free + 0.5 * free * ((far - free) / (0.5 * free)).tanh()) / far } else { 1.0 };
         // (Not over the top or under the bottom.)
         [lead[0] * by, (lead[1] * by).clamp((-1.4 - self.up).min(0.0), (1.4 - self.up).max(0.0))]
     }
@@ -288,6 +323,8 @@ pub(crate) struct Follow {
     /// Of the last frame: what the camera had been given that shows in it.
     shows: Option<[f64; 2]>,
     clock: Clock,
+    /// The most it was turned on by at the last frame.
+    most: Option<f64>,
     /// Frames for which its pictures go on being made as turned on, after the last that was: what they are spread by at
     /// their edges ends slowly.
     pub(crate) after: u32,
@@ -311,9 +348,10 @@ impl Follow {
         self.around.last = None;
     }
 
-    /// The frame at the present now: its camera's rows to the world (right, up, back, place).
-    pub(crate) fn present(&mut self, to_world: &M4) -> Lead {
-        let lead = self.frame(to_world, Mouse::read(), most());
+    /// The frame at the present now: its camera's rows to the world (right, up, back, place). `long`: how long its pictures
+    /// are shown for.
+    pub(crate) fn present(&mut self, to_world: &M4, long: Duration) -> Lead {
+        let lead = self.frame(to_world, Mouse::read(), long.as_secs_f64() * 1e6, most());
         self.said.keep(lead.at(1.0), self.trust, self.late[1], self.around.by);
         lead
     }
@@ -342,7 +380,7 @@ impl Follow {
         (off[1] - off[0], went, n)
     }
 
-    fn frame(&mut self, to_world: &M4, mouse: Mouse, most: f64) -> Lead {
+    fn frame(&mut self, to_world: &M4, mouse: Mouse, long: f64, most: f64) -> Lead {
         let ahead = [0, 1, 2].map(|i| -to_world[2][i]);
         let angles = [ahead[1].atan2(ahead[0]), ahead[2].clamp(-1.0, 1.0).asin()];
         self.around.frame(to_world);
@@ -403,17 +441,21 @@ impl Follow {
         }
         let shows = self.given(self.frames.len() - 1, self.late[1]);
         let shown = self.shows.replace(shows).unwrap_or(shows);
-        // Where the mouse is so far ahead that much of the picture would be made up, its newest motion is shown a little later.
-        let trust = self.trust;
-        let when = self.clock.next(mouse.now as f64, |time| {
-            let at = mouse.at(time);
-            let far = ((at[0] - shows[0]) * trust[0]).hypot((at[1] - shows[1]) * trust[1]);
-            1.0 - 0.5 * ((far / most - 1.0) / 0.5).clamp(0.0, 1.0)
+        let went = (shows[0] - shown[0]).hypot(shows[1] - shown[1]);
+        let when = self.clock.next(Step {
+            now: mouse.now as f64,
+            tick: (mouse.tick != 0).then_some(mouse.tick as f64),
+            long,
+            late: self.late[1],
+            went,
+            stands: went < 2e-4 && (mouse.all[0] - shows[0]).hypot(mouse.all[1] - shows[1]) < 2e-4,
+            most,
         });
-        // (Never before that frame's own tick.)
-        let when = [when[0], when[1].max(mouse.tick as f64).min(mouse.now as f64)];
-        self.clock.at = when[1];
-        Lead { mouse, when, given: [shown, shows], trust: [trusted, trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most }
+        // (More of a fast turn: as much as it goes in some 20 ms. The title's frames are not even to that, and a camera held to
+        // less would start and stand with them.)
+        let most = most + 0.02 * went / (long / 1e6);
+        let most = [self.most.replace(most).unwrap_or(most), most];
+        Lead { mouse, when, given: [shown, shows], trust: [trusted, self.trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most }
     }
 }
 
@@ -615,7 +657,7 @@ mod tests {
                 lately: lately.collect(),
             };
             let was = own.last().copied().unwrap_or(shown);
-            let lead = follow.frame(&camera(shown[0], shown[1], [at * 0.002, 0.0, 0.0], 3.2), mouse, most);
+            let lead = follow.frame(&camera(shown[0], shown[1], [at * 0.002, 0.0, 0.0], 3.2), mouse, 50_430.0, most);
             for k in 1..=10 {
                 let t = f64::from(k) / 10.0;
                 let l = lead.at(t);
@@ -663,20 +705,45 @@ mod tests {
         }
     }
 
+    /// At 15 frames a second, presented 25 and 100 ms after one another, the camera a seventh of a second behind the mouse: a
+    /// turn far too fast for the limit goes on evenly, and hardly ahead of the title's.
+    #[test]
+    fn a_fast_turn_at_a_low_rate_goes_on_evenly() {
+        const LONG: f64 = 62.0;
+        let way = |ms: f64| ((ms - 3000.0) * 0.0021).max(0.0);
+        let (mut follow, mut was, mut views, mut leads) = (Follow::default(), 0.0, Vec::new(), Vec::new());
+        for n in 0..80 {
+            let tick = 1000.0 + f64::from(n) * LONG + [6.0, -9.0, 3.0, -4.0, 8.0][n as usize % 5];
+            let now = tick + 143.0 + if n % 2 == 0 { 18.0 } else { -18.0 };
+            let lately = (0..300).map(|k| now.floor() - 599.0 + 2.0 * f64::from(k)).map(|at| ((at * 1000.0) as u64, [way(at) - way(at - 2.0), 0.0])).collect();
+            let mouse = Mouse { now: (now * 1000.0) as u64, tick: (tick * 1000.0) as u64, free: true, given: Some([way(tick), 0.0]), all: [way(now.floor() - 1.0), 0.0], lately };
+            let lead = follow.frame(&camera(way(tick), 0.0, [0.0; 3], 3.0), mouse, LONG * 1000.0, 2f64.to_radians());
+            for t in [0.25, 0.5, 0.75, 1.0] {
+                let by = lead.at(t)[0];
+                views.push(was + (way(tick) - was) * t + by);
+                leads.push(by.abs());
+            }
+            was = way(tick);
+        }
+        let steps: Vec<f64> = views[200..].windows(2).map(|v| (v[1] - v[0]) / (0.0021 * LONG / 4.0)).collect();
+        assert!(steps.iter().all(|s| (0.75..1.25).contains(s)), "{steps:.2?}");
+        assert!(leads[200..].iter().sum::<f64>() / 120.0 < 1.5f64.to_radians());
+    }
+
     /// No lead where the camera does not do what the mouse says; and a frame that is not known does not undo it.
     #[test]
     fn a_camera_that_does_not_follow_has_no_lead() {
         let mut follow = Follow::default();
         let mouse = |n: f64, given: bool| Mouse { now: 5_000_000 + (n * 50_000.0) as u64, tick: 0, free: true, given: given.then_some([n * 0.03; 2]), all: [n * 0.03 + 0.02; 2], lately: vec![] };
         for n in 0..40 {
-            follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), true), 0.1);
+            follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), true), 50_000.0, 0.1);
         }
         assert_eq!(follow.trust, [1.0, 0.0]);
         for n in 40..43 {
-            assert!(follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), false), 0.1).at(1.0)[0] > 0.01);
+            assert!(follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), false), 50_000.0, 0.1).at(1.0)[0] > 0.01);
         }
         for n in 43..53 {
-            follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), false), 0.1);
+            follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), false), 50_000.0, 0.1);
         }
         assert_eq!(follow.trust, [0.0; 2]);
     }
@@ -693,7 +760,7 @@ mod tests {
                 view += if stands { 0.0 } else { 0.03 };
                 let n = f64::from(n);
                 let mouse = Mouse { now: 5_000_000 + (n * 50_000.0) as u64, tick: 0, free: !(told && stands), given: Some([n * 0.03, 0.0]), all: [n * 0.03 + 0.04, 0.0], lately: vec![] };
-                led.push(follow.frame(&camera(view, 0.0, [0.0; 3], 3.0), mouse, 0.1).at(1.0)[0]);
+                led.push(follow.frame(&camera(view, 0.0, [0.0; 3], 3.0), mouse, 50_000.0, 0.1).at(1.0)[0]);
             }
             assert!(led[29] > 0.03, "{led:.3?}");
             let last = if told { 31 } else { 32 };

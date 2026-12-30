@@ -103,20 +103,21 @@ struct Even {
 impl Even {
     /// The next frame is made at `made` and stands for `long`: what its pictures are reckoned from.
     fn next(&mut self, made: Instant, long: Duration) -> Instant {
-        const MOST_BEHIND: f64 = 0.014;
+        // (At 15 frames a second the card is uneven by more than at 40.)
+        let most_behind = (0.4 * long.as_secs_f64()).clamp(0.014, 0.03);
         let after = |t: Instant, s: f64| if s < 0.0 { t - Duration::from_secs_f64(-s) } else { t + Duration::from_secs_f64(s) };
         let step = long.as_secs_f64();
         let from = match self.last {
             Some((was, next)) if made.saturating_duration_since(was).as_secs_f64() < (2.2 * step).min(PAUSE.as_secs_f64()) => {
                 let took = made.saturating_duration_since(was).as_secs_f64();
                 self.off += ((took - step).abs() - self.off) / 12.0;
-                let behind = (1.5 * self.off).clamp(0.001, MOST_BEHIND);
+                let behind = (1.5 * self.off).clamp(0.001, most_behind);
                 let short = if made > next { (made - next).as_secs_f64() } else { -(next - made).as_secs_f64() } + behind;
                 // (Slowly to where it should be, a twentieth of a step at most; what is not made yet cannot be shown.)
-                after(next, (0.1 * short).clamp(-0.05 * step, 0.05 * step)).clamp(made, after(made, 2.0 * MOST_BEHIND))
+                after(next, (0.1 * short).clamp(-0.05 * step, 0.05 * step)).clamp(made, after(made, 2.0 * most_behind))
             }
             // A start, or a hitch: from here on anew.
-            _ => after(made, (1.5 * self.off).min(MOST_BEHIND)),
+            _ => after(made, (1.5 * self.off).min(most_behind)),
         };
         self.last = Some((made, from + long));
         from

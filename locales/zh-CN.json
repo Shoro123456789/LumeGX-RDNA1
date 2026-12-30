@@ -611,6 +611,7 @@
     "status.turning_needs": "目前不起作用：需要“镜头重投影 (MVFG)”，以及使用 MVFG 的帧生成（自动，或 1.5x 之类的档位）。",
     "status.turning_needs_queue": "目前不起作用：请开启“帧生成使用单独队列”并重新启动游戏。",
     "status.turning_rate": "转动时每秒最多 {0} 张画面，屏幕为 {1} Hz。",
+    "status.turning_rests": "暂停中：显卡已满负荷，更多画面会不均匀。有余量时会自动恢复。",
     "status.turning_too_low": "目前不起作用：每秒 {0} 张并不多于帧生成的 {1} 张。请调高。",
     "status.light_failed": "无法创建其着色器，保留另一种光照。",
     "status.light_left_out": "目前无效：手动设置的 LARP_SCREEN_PROBES 或 LARP_SCREEN_PROBES_TRACE 关闭了两种光照。",

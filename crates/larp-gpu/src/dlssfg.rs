@@ -588,8 +588,9 @@ fn rate_of(generator: Generator) -> Option<Rate> {
 /// another thread between the present's reading of the count and this: a rate of another count waits for the
 /// next present, and this frame's pictures lie at even parts. (Its moments were more than the pictures once,
 /// and the game ended.)
-fn phases_for(rate: Option<Rate>, each: u32, steps: &mut Steps, step: Duration) -> Option<Phases> {
-    let phases = rate.filter(|rate| rate.most() == each).map(|rate| steps.next(rate, step));
+/// `even`: they are shown at even steps.
+fn phases_for(rate: Option<Rate>, each: u32, steps: &mut Steps, step: Duration, even: bool) -> Option<Phases> {
+    let phases = rate.filter(|rate| rate.most() == each).map(|rate| if even { steps.next_even(rate, step) } else { steps.next(rate, step) });
     if phases.is_none() {
         // The title's own picture ends the frame: the next follow it.
         steps.anew();
@@ -623,6 +624,9 @@ pub fn turning_status() -> String {
         && step.as_secs_f64() * f64::from(n) >= betweens::WORTH_IT
     {
         return i18n::format("status.turning_too_low", &[&rate, &n]);
+    }
+    if betweens::rests() {
+        return i18n::text("status.turning_rests").to_owned();
     }
     i18n::format("status.turning_rate", &[&rate, &hz])
 }
@@ -2005,7 +2009,7 @@ impl Presenting {
 
     /// The time between two beats, where the pictures go on one ([`crate::betweens`]): not where MVFG's come as often.
     fn beats(&self) -> Option<Duration> {
-        if !betweens::wanted() || !self.line.evenly {
+        if !betweens::wanted() || betweens::rests() || !self.line.evenly {
             return None;
         }
         let hz = crate::screenrate::hz();
@@ -2227,6 +2231,9 @@ impl Presenting {
         drop(apart);
         crate::host::presented(result);
         let took = called.elapsed();
+        if presentqueue::own().is_some() {
+            betweens::called(took);
+        }
         let us = took.as_micros() as u64;
         CALLED_US.fetch_add(us, Relaxed);
         CALLED_MOST_US.fetch_max(us, Relaxed);
@@ -3170,7 +3177,7 @@ pub(crate) fn present(
         || (wanted.any_moment && p.feature.as_ref().is_none_or(|f| f.made_for != wanted));
     let earlier = p.earlier.unwrap_or(view);
     // At a rate: the moments of this frame's pictures, none of them where it starts anew.
-    let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step);
+    let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step, generator == Generator::Mvfg && crate::latecam::wanted());
     // MVFG's are turned on with what the mouse did since: where the interface is apart from the picture, or it would turn too.
     let mut turns = Vec::new();
     let mut views = None;
@@ -3181,7 +3188,7 @@ pub(crate) fn present(
         if reset {
             p.late.broken();
         }
-        let lead = p.late.present(&view.to_world);
+        let lead = p.late.present(&view.to_world, phases.map(|p| p.long()).filter(|l| !l.is_zero()).unwrap_or(p.step.clamp(Duration::from_millis(5), PAUSE)));
         let apart = !over.is_empty() || hudless.is_some();
         if !apart && !reset {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -4211,7 +4218,7 @@ mod disclosure_tests {
             for after in rates() {
                 let mut steps = Steps::new();
                 for _ in 0..20 {
-                    let phases = phases_for(after, each, &mut steps, step);
+                    let phases = phases_for(after, each, &mut steps, step, false);
                     assert!(phases.is_none_or(|p| p.len() <= each), "{before:?} to {after:?}: {phases:?}");
                 }
             }
@@ -4219,8 +4226,8 @@ mod disclosure_tests {
         // The player's: 1.1x to auto 60, at four pictures to a slow frame. The next present has them.
         let (slow, fast) = (Rate::of(0.1).unwrap(), Rate::of(60.0));
         let mut steps = Steps::new();
-        assert_eq!(phases_for(fast, slow.most(), &mut steps, step), None);
-        assert!(phases_for(fast, 4, &mut steps, step).is_some_and(|p| p.len() > slow.most()));
+        assert_eq!(phases_for(fast, slow.most(), &mut steps, step, false), None);
+        assert!(phases_for(fast, 4, &mut steps, step, false).is_some_and(|p| p.len() > slow.most()));
     }
 
     #[test]

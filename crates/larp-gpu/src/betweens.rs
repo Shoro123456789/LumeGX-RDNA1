@@ -8,12 +8,12 @@
 //!
 //! While it turns, all pictures are shown on an even beat ([`Beat`]), MVFG's too, each turned to where the camera is at that
 //! time. Where the card has not come to the last one yet, or the last call was held, a beat is left out: MVFG's own are never
-//! late for one of these.
+//! late for one of these. Where its calls are long all the time there is no beat at all ([`called`]).
 //!
 //! Only with a queue for the presents ([`crate::presentqueue`]): on the title's own such a picture would stand behind a whole
 //! frame of it. And not with the interface drawn into the picture, which would turn too.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,31 @@ pub(crate) fn wanted() -> bool {
 /// Why it does nothing now, though asked for: whether the pictures' queue is missing.
 pub fn needs_queue() -> bool {
     ASKED.load(Relaxed) != 0 && crate::presentqueue::own().is_none()
+}
+
+/// How long the Present calls take, in the mean of the last ones, microseconds; and whether the beat rests for it.
+static CALL_US: AtomicU32 = AtomicU32::new(0);
+static RESTS: AtomicBool = AtomicBool::new(false);
+
+/// A Present call took so long. With the card or its memory full each waits ten milliseconds and more, and pictures 5 ms
+/// apart come unevenly, MVFG's own too: worse than none between them. So there are none until the calls are short again.
+pub(crate) fn called(took: Duration) {
+    let was = CALL_US.load(Relaxed);
+    let now = was as i64 + (took.as_micros().min(50_000) as i64 - was as i64) / 32;
+    CALL_US.store(now as u32, Relaxed);
+    let rests = if RESTS.load(Relaxed) { now > 2_500 } else { now > 5_000 };
+    if RESTS.swap(rests, Relaxed) != rests && ASKED.load(Relaxed) != 0 {
+        if rests {
+            tracing::info!("turning: no pictures between MVFG's for now: the card is full, a Present call takes {:.1} ms", now as f64 / 1e3);
+        } else {
+            tracing::info!("turning: pictures between MVFG's again: a Present call takes {:.1} ms", now as f64 / 1e3);
+        }
+    }
+}
+
+/// Whether there are none for now, as the card is full.
+pub(crate) fn rests() -> bool {
+    RESTS.load(Relaxed)
 }
 
 /// A beat longer than this share of the time between MVFG's pictures adds none to them.
@@ -519,6 +544,21 @@ mod tests {
     fn with_the_card_behind_only_mvfgs_own_are_shown() {
         let out = shown(Duration::from_millis(5), 2.0, |_| true);
         assert!(out.iter().all(|o| o.2) && (59..=61).contains(&out.len()), "{}", out.len());
+    }
+
+    /// Long calls end it, and short ones bring it back; one long call does not.
+    #[test]
+    fn it_rests_while_the_calls_are_long() {
+        let call = |ms: u64, n: usize| (0..n).for_each(|_| called(Duration::from_millis(ms)));
+        call(1, 100);
+        call(50, 1);
+        assert!(!rests());
+        call(11, 60);
+        assert!(rests());
+        call(4, 200);
+        assert!(rests());
+        call(1, 200);
+        assert!(!rests());
     }
 
     /// A camera that stands: each picture once, at its time.

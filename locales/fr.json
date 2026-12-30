@@ -611,6 +611,7 @@
     "status.turning_needs": "Sans effet pour l’instant : nécessite « Reprojection de caméra (MVFG) » et la génération d’images par MVFG, en Auto ou à un pas comme 1.5x.",
     "status.turning_needs_queue": "Sans effet pour l’instant : activez « File séparée pour la génération » et relancez le jeu.",
     "status.turning_rate": "Jusqu’à {0} images par seconde pendant la rotation, sur un écran à {1} Hz.",
+    "status.turning_rests": "En pause : la carte graphique est saturée et d’autres images arriveraient irrégulièrement. Reprend tout seul dès qu’il y a de la marge.",
     "status.turning_too_low": "Sans effet pour l’instant : {0} images par seconde ne dépassent pas les {1} de la génération d’images. Augmentez la valeur.",
     "status.light_failed": "Ses shaders n'ont pas pu être créés ; l'autre éclairage reste.",
     "status.light_left_out": "Sans effet actuellement : LARP_SCREEN_PROBES ou LARP_SCREEN_PROBES_TRACE est définie à la main et désactive les deux éclairages.",
