@@ -14,7 +14,7 @@
 //! frame of it. And not with the interface drawn into the picture, which would turn too.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
@@ -48,22 +48,55 @@ pub fn needs_queue() -> bool {
     ASKED.load(Relaxed) != 0 && crate::presentqueue::own().is_none()
 }
 
-/// How long the Present calls take, in the mean of the last ones, microseconds; and whether the beat rests for it.
-static CALL_US: AtomicU32 = AtomicU32::new(0);
+/// How long the Present calls take, in the mean, and whether the beat rests for it.
+static CALLS: Mutex<Calls> = Mutex::new(Calls { mean: 0.0, since: 0, wait: 0 });
 static RESTS: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct Calls {
+    /// Microseconds.
+    mean: f64,
+    /// When it last began or ended to rest, and how long it rests at least.
+    since: u64,
+    wait: u64,
+}
+
+impl Calls {
+    /// A call that ended `now` took `us`: whether to rest, if it did till now or not. On and off with every second is worse
+    /// than either: it rests for a quarter of a minute at least, and twice as long each time it has to again soon.
+    fn next(&mut self, now: u64, us: f64, rests: bool) -> bool {
+        const LEAST: u64 = 15_000_000;
+        const MOST: u64 = 240_000_000;
+        self.mean += (us.min(50_000.0) - self.mean) / 32.0;
+        let gone = now.saturating_sub(self.since);
+        if rests {
+            if self.mean > 2_500.0 || gone < self.wait {
+                return true;
+            }
+        } else if self.mean <= 5_000.0 {
+            return false;
+        } else {
+            self.wait = if self.wait != 0 && gone < 60_000_000 { (self.wait * 2).min(MOST) } else { LEAST };
+        }
+        self.since = now;
+        !rests
+    }
+}
 
 /// A Present call took so long. With the card or its memory full each waits ten milliseconds and more, and pictures 5 ms
 /// apart come unevenly, MVFG's own too: worse than none between them. So there are none until the calls are short again.
 pub(crate) fn called(took: Duration) {
-    let was = CALL_US.load(Relaxed);
-    let now = was as i64 + (took.as_micros().min(50_000) as i64 - was as i64) / 32;
-    CALL_US.store(now as u32, Relaxed);
-    let rests = if RESTS.load(Relaxed) { now > 2_500 } else { now > 5_000 };
-    if RESTS.swap(rests, Relaxed) != rests && ASKED.load(Relaxed) != 0 {
+    let was = RESTS.load(Relaxed);
+    let mut calls = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
+    let rests = calls.next(crate::inputage::now(), took.as_micros() as f64, was);
+    let mean = calls.mean / 1e3;
+    drop(calls);
+    RESTS.store(rests, Relaxed);
+    if rests != was && ASKED.load(Relaxed) != 0 {
         if rests {
-            tracing::info!("turning: no pictures between MVFG's for now: the card is full, a Present call takes {:.1} ms", now as f64 / 1e3);
+            tracing::info!("turning: no pictures between MVFG's for now: the card is full, a Present call takes {mean:.1} ms");
         } else {
-            tracing::info!("turning: pictures between MVFG's again: a Present call takes {:.1} ms", now as f64 / 1e3);
+            tracing::info!("turning: pictures between MVFG's again: a Present call takes {mean:.1} ms");
         }
     }
 }
@@ -546,19 +579,30 @@ mod tests {
         assert!(out.iter().all(|o| o.2) && (59..=61).contains(&out.len()), "{}", out.len());
     }
 
-    /// Long calls end it, and short ones bring it back; one long call does not.
+    /// Long calls end it, one does not; short ones bring it back, not at once, and later each time.
     #[test]
     fn it_rests_while_the_calls_are_long() {
-        let call = |ms: u64, n: usize| (0..n).for_each(|_| called(Duration::from_millis(ms)));
-        call(1, 100);
-        call(50, 1);
-        assert!(!rests());
-        call(11, 60);
-        assert!(rests());
-        call(4, 200);
-        assert!(rests());
-        call(1, 200);
-        assert!(!rests());
+        let (mut calls, mut rests, mut now) = (Calls { mean: 0.0, since: 0, wait: 0 }, false, 100_000_000);
+        let mut call = |ms: f64, seconds: f64| {
+            let mut turned = Vec::new();
+            for _ in 0..(seconds * 60.0) as u32 {
+                now += 16_667;
+                let next = calls.next(now, ms * 1e3, rests);
+                if next != rests {
+                    turned.push(next);
+                }
+                rests = next;
+            }
+            (rests, turned.len())
+        };
+        assert_eq!(call(1.0, 2.0), (false, 0));
+        assert_eq!(call(50.0, 0.02), (false, 0));
+        assert_eq!(call(11.0, 1.0), (true, 1));
+        assert_eq!(call(4.0, 30.0), (true, 0));
+        assert_eq!(call(1.0, 3.0), (false, 1));
+        // Now long, now short, second by second: hardly ever another way.
+        let turned: usize = (0..60).map(|n| call(if n % 2 == 0 { 12.0 } else { 1.0 }, 1.0).1).sum();
+        assert!(turned <= 4, "{turned}");
     }
 
     /// A camera that stands: each picture once, at its time.

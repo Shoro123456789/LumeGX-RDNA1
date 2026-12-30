@@ -267,7 +267,9 @@ impl Clock {
     /// From and to when the mouse's motion is shown up to this frame.
     fn next(&mut self, s: Step) -> [f64; 2] {
         const SLOWEST: f64 = 1.05;
-        const FASTEST: f64 = 7.0;
+        const FASTEST: f64 = 12.0;
+        // A sharp turn holds it back for some seconds, not for half a minute.
+        const LASTS: f64 = 3e6;
         let tick = s.tick.unwrap_or(s.now - self.behind);
         let anew = self.at == 0.0 || (tick - self.tick - s.long).abs() > 250_000.0;
         if anew {
@@ -281,16 +283,31 @@ impl Clock {
             self.tick = next + if s.stands { 0.4 * off } else { (0.1 * off).clamp(-0.06 * s.long, 0.06 * s.long) };
             self.behind += (s.now - tick - self.behind) / 16.0;
         }
-        self.fastest = (self.fastest * (-s.long / 30e6).exp()).max(s.went / (s.long / 1e6)).clamp(SLOWEST, FASTEST);
-        // (The least limit is for a calm picture: hardly ahead at all. The larger ones are for a quick camera.)
-        let share = 0.3 + 0.7 * ((s.most.to_degrees() - 2.0) / 4.0).clamp(0.0, 1.0);
-        let ahead = (share * s.most / self.fastest * 1e6).min((self.behind - 10_000.0).max(0.0));
+        self.fastest = (self.fastest * (-s.long / LASTS).exp()).max(s.went / (s.long / 1e6)).clamp(SLOWEST, FASTEST);
+        // (The least limit is for a calm picture, a little ahead. The larger ones are for a quick camera.)
+        let longest = 30_000.0 + 15_000.0 * (s.most.to_degrees() - 2.0).max(0.0);
+        let share = 0.7 + 0.3 * ((s.most.to_degrees() - 2.0) / 4.0).clamp(0.0, 1.0);
+        let ahead = (share * s.most / self.fastest * 1e6).min(longest).min((self.behind - 10_000.0).max(0.0));
         let by = if anew || s.stands { ahead - self.ahead } else { (ahead - self.ahead).clamp(-0.08 * s.long, 0.05 * s.long) };
         self.ahead += by;
         let to = (self.tick - s.late * s.long + self.ahead).min(s.now);
         let from = if anew || s.stands { to - s.long } else { self.at.min(to) };
         self.at = to;
         [from, to]
+    }
+}
+
+/// Where on the way between two frames a picture's camera stands that would stand at `t`, the camera having turned by `turn`
+/// between them and the picture being `wide` (radians). In a turn that takes it out of most of its picture within a frame
+/// neither frame has what lies halfway: such pictures stand nearer to the frame they are next to.
+pub(crate) fn nearer(t: f64, turn: f64, wide: f64) -> f64 {
+    let part = 0.5 * wide / turn.max(1e-6);
+    if part >= 1.0 {
+        t
+    } else if t < 0.5 {
+        t * part
+    } else {
+        1.0 - (1.0 - t) * part
     }
 }
 
@@ -495,7 +512,8 @@ impl Follow {
         });
         // (More of a fast turn: as much as it goes in some 20 ms. The title's frames are not even to that, and a camera held to
         // less would start and stand with them.)
-        let most = most + 0.02 * went / (long / 1e6);
+        // But little more: with no end to it a sharp turn was turned on by 70 degrees, and its picture was all made up.
+        let most = most + (0.02 * went / (long / 1e6)).min(1.5f64.to_radians());
         let most = [self.most.replace(most).unwrap_or(most), most];
         Lead { mouse, when, given: [shown, shows], trust: [trusted, self.trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most }
     }
@@ -723,6 +741,38 @@ mod tests {
             // (The ticks of the test's title are uneven by some 10 ms.)
             assert!((was - on - ahead).abs() < 15.0, "{late} {most}: {was} {on} {ahead}");
         }
+    }
+
+    /// However fast the mouse goes, the pictures are not turned on by more than the title's frames can fill.
+    #[test]
+    fn a_very_sharp_turn_is_not_turned_on_far() {
+        for (most, end) in [(2.0f64, 5.3), (3.5, 7.6), (6.0, 11.3)] {
+            // 180 degrees in an eighth of a second, there and back.
+            let way = |ms: f64| { let x = (ms - 3000.0) / 125.0; [std::f64::consts::PI * if (x / 8.0) as i64 % 2 == 0 { (x % 8.0).clamp(0.0, 1.0) } else { 1.0 - (x % 8.0).clamp(0.0, 1.0) }, 0.0] };
+            let mut follow = Follow::default();
+            let mut far = 0.0f64;
+            for n in 0..200 {
+                let tick = 1000.0 + f64::from(n) * 60.0 + [6.0, -19.0, 13.0, -4.0, 18.0][n as usize % 5];
+                let now = tick + 80.0;
+                let lately = (0..300).map(|k| now.floor() - 599.0 + 2.0 * f64::from(k)).map(|at| ((at * 1000.0) as u64, [way(at)[0] - way(at - 2.0)[0], 0.0])).collect();
+                let mouse = Mouse { now: (now * 1000.0) as u64, taken: (tick * 1000.0) as u64, free: true, given: Some(way(tick)), all: way(now.floor() - 1.0), lately };
+                let lead = follow.frame(&camera(way(tick)[0], 0.0, [0.0; 3], 3.0), mouse, 60_000.0, most.to_radians());
+                far = (0..=4).map(|k| lead.at(f64::from(k) / 4.0)[0].abs()).fold(far, f64::max);
+            }
+            assert!(far.to_degrees() < end, "{most}: {}", far.to_degrees());
+        }
+    }
+
+    #[test]
+    fn pictures_of_a_wide_turn_stand_by_their_frames() {
+        assert_eq!([0.0, 0.3, 0.5, 1.0].map(|t| nearer(t, 0.5, 1.4)), [0.0, 0.3, 0.5, 1.0]);
+        // 140 degrees in a picture 80 wide: none more than 20 from a frame.
+        let (turn, wide) = (140f64.to_radians(), 80f64.to_radians());
+        for k in 0..=20 {
+            let t = nearer(f64::from(k) / 20.0, turn, wide);
+            assert!(t.min(1.0 - t) * turn <= 20.01f64.to_radians(), "{k}: {t}");
+        }
+        assert_eq!((nearer(0.0, turn, wide), nearer(1.0, turn, wide)), (0.0, 1.0));
     }
 
     fn evenness(views: &[[f64; 2]]) -> f64 {

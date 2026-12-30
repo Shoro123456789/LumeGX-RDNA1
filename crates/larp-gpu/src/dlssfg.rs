@@ -1555,6 +1555,11 @@ impl View {
         crate::latecam::turn(lead, upright, around, &self.to_clip, &self.from_clip)
     }
 
+    /// By what angle it looks another way than `earlier`, radians.
+    fn turned_from(&self, earlier: &View) -> f64 {
+        (0..3).map(|k| self.to_world[2][k] * earlier.to_world[2][k]).sum::<f64>().clamp(-1.0, 1.0).acos()
+    }
+
     /// How the camera went since `earlier`, for [`crate::fsrfg::Frame::way`]: its right and its up axis (as far as the
     /// picture's edge is off at a distance of one) and its way since then, each along the way it looked then.
     fn way_from(&self, earlier: &View) -> [f32; 3] {
@@ -3181,6 +3186,8 @@ pub(crate) fn present(
     // MVFG's are turned on with what the mouse did since: where the interface is apart from the picture, or it would turn too.
     let mut turns = Vec::new();
     let mut views = None;
+    // Where its pictures' cameras stand between the two frames, if not by their time.
+    let mut moments: Option<Vec<f32>> = None;
     let mut phases = phases;
     if generator != Generator::Mvfg || !crate::latecam::wanted() {
         p.late.broken();
@@ -3195,12 +3202,17 @@ pub(crate) fn present(
             SAID.call_once(|| tracing::info!("MVFG: a frame is not turned on with the mouse: its interface is not apart from the picture (said once)"));
         }
         let all = phases.map(Phases::all_made);
-        let leads: Vec<_> = all.as_ref().map_or(&[][..], Phases::generated).iter().map(|&t| (f64::from(t), lead.at(f64::from(t)))).collect();
+        let turn = view.turned_from(&earlier);
+        let wide = 2.0 * (1.0 / view.to_clip[0][0]).atan();
+        let at: Vec<_> = all.as_ref().map_or(&[][..], Phases::generated).iter().map(|&t| crate::latecam::nearer(f64::from(t), turn, wide)).collect();
+        let leads: Vec<_> = at.iter().map(|&t| (t, lead.at(t))).collect();
         let led = leads.iter().any(|(_, lead)| lead.iter().any(|v| v.abs() > 5e-5));
         p.late.after = if led { 48 } else { p.late.after.saturating_sub(1) };
         if apart && crate::mvfg::camera_on() && p.late.after != 0 {
             phases = all;
-            if !pictures.depths.is_empty() && !over.is_empty() {
+            moments = Some(at.iter().map(|&t| t as f32).collect());
+            // (Nor are there any between those of a turn that goes in leaps.)
+            if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.3 * wide {
                 views = Some(Arc::new(betweens::Views {
                     looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
                     around: p.late.around.place(),
@@ -3426,7 +3438,7 @@ pub(crate) fn present(
                             hudless: bare,
                             // (Started anew nothing made is shown, below: the frame is only kept for the next.)
                             outputs: if reset { &[] } else { &pictures.generated[..makes as usize] },
-                            phases: phases.as_ref().map(Phases::generated),
+                            phases: moments.as_deref().or_else(|| phases.as_ref().map(Phases::generated)),
                             bars,
                             size,
                             format,
