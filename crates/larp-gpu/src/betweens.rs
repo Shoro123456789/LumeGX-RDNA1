@@ -8,12 +8,12 @@
 //!
 //! While it turns, all pictures are shown on an even beat ([`Beat`]), MVFG's too, each turned to where the camera is at that
 //! time. Where the card has not come to the last one yet, or the last call was held, a beat is left out: MVFG's own are never
-//! late for one of these. Where its calls are long all the time there is no beat at all ([`called`]).
+//! late for one of these. Where the calls get long the beat gets slower, and where they stay so there is none ([`called`]).
 //!
 //! Only with a queue for the presents ([`crate::presentqueue`]): on the title's own such a picture would stand behind a whole
 //! frame of it. And not with the interface drawn into the picture, which would turn too.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -48,71 +48,106 @@ pub fn needs_queue() -> bool {
     ASKED.load(Relaxed) != 0 && crate::presentqueue::own().is_none()
 }
 
-/// How long the Present calls take, in the mean, and whether the beat rests for it.
-static CALLS: Mutex<Calls> = Mutex::new(Calls { mean: 0.0, since: 0, wait: 0 });
-static RESTS: AtomicBool = AtomicBool::new(false);
+/// How long the Present calls take, and what beat that allows.
+static CALLS: Mutex<Calls> = Mutex::new(Calls { mean: 3_000.0, level: FIRST, since: 0, rests: 0, climbs: 0, climbed: false, long: 0 });
+static LEVEL: AtomicUsize = AtomicUsize::new(FIRST);
+static MEAN_US: AtomicU32 = AtomicU32::new(0);
+
+/// The beat's parts of what was asked for, the quickest first; after the last it rests.
+const PARTS: [f64; 4] = [1.0, 1.5, 2.0, 2.5];
+const FIRST: usize = 2;
+const RESTS: usize = PARTS.len();
 
 #[derive(Clone, Copy)]
 struct Calls {
     /// Microseconds.
     mean: f64,
-    /// When it last began or ended to rest, and how long it rests at least.
+    level: usize,
+    /// When it last came to that, how long it rests at least, and how long it stays before it tries a quicker one.
     since: u64,
-    wait: u64,
+    rests: u64,
+    climbs: u64,
+    /// It came there from a slower one.
+    climbed: bool,
+    /// When the calls were last not short.
+    long: u64,
 }
 
 impl Calls {
-    /// A call that ended `now` took `us`: whether to rest, if it did till now or not. On and off with every second is worse
-    /// than either: it rests for a quarter of a minute at least, and twice as long each time it has to again soon.
-    fn next(&mut self, now: u64, us: f64, rests: bool) -> bool {
+    /// A call that ended `now` took `us`: whether the beat is another from now on. A slower one as the calls get long, and a
+    /// quicker one only after a good while of short ones: to and fro with every second is worse than any of them.
+    fn next(&mut self, now: u64, us: f64) -> bool {
+        const LONG: f64 = 6_000.0;
+        const SHORT: f64 = 2_000.0;
+        const SETTLES: u64 = 1_500_000;
         const LEAST: u64 = 15_000_000;
         const MOST: u64 = 240_000_000;
         self.mean += (us.min(50_000.0) - self.mean) / 32.0;
-        let gone = now.saturating_sub(self.since);
-        if rests {
-            if self.mean > 2_500.0 || gone < self.wait {
-                return true;
-            }
-        } else if self.mean <= 5_000.0 {
-            return false;
-        } else {
-            self.wait = if self.wait != 0 && gone < 60_000_000 { (self.wait * 2).min(MOST) } else { LEAST };
+        if self.mean >= SHORT {
+            self.long = now;
         }
-        self.since = now;
-        !rests
+        let gone = now.saturating_sub(self.since);
+        let short = now.saturating_sub(self.since.max(self.long));
+        let slower = self.level < RESTS && self.mean > LONG && gone > SETTLES;
+        let quicker = match self.level {
+            0 => false,
+            // (The slowest beat asks for less than the quicker ones.)
+            RESTS => self.mean < 2.0 * SHORT && gone > self.rests.max(LEAST),
+            _ => short > self.climbs.max(LEAST),
+        };
+        if slower {
+            if self.climbed && gone < 60_000_000 {
+                // It was too much to try: not again so soon.
+                let wait = if self.level + 1 == RESTS { &mut self.rests } else { &mut self.climbs };
+                *wait = ((*wait).max(LEAST) * 2).min(MOST);
+            }
+            self.level += 1;
+            // (What the next one does to the calls is seen from here on.)
+            self.mean = 0.5 * LONG;
+        } else if quicker {
+            self.level -= 1;
+        } else {
+            return false;
+        }
+        (self.climbed, self.since) = (quicker, now);
+        true
     }
 }
 
 /// A Present call took so long. With the card or its memory full each waits ten milliseconds and more, and pictures 5 ms
-/// apart come unevenly, MVFG's own too: worse than none between them. So there are none until the calls are short again.
+/// apart come unevenly, MVFG's own too. So the beat is as quick as the calls allow, and there is none where they allow none.
 pub(crate) fn called(took: Duration) {
-    let was = RESTS.load(Relaxed);
     let mut calls = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
-    let rests = calls.next(crate::inputage::now(), took.as_micros() as f64, was);
-    let mean = calls.mean / 1e3;
+    let other = calls.next(crate::inputage::now(), took.as_micros() as f64);
+    let now = *calls;
     drop(calls);
-    RESTS.store(rests, Relaxed);
-    if rests != was && ASKED.load(Relaxed) != 0 {
-        if rests {
-            tracing::info!("turning: no pictures between MVFG's for now: the card is full, a Present call takes {mean:.1} ms");
-        } else {
-            tracing::info!("turning: pictures between MVFG's again: a Present call takes {mean:.1} ms");
+    MEAN_US.store(now.mean as u32, Relaxed);
+    LEVEL.store(now.level, Relaxed);
+    if other && ASKED.load(Relaxed) != 0 {
+        match PARTS.get(now.level) {
+            Some(part) => tracing::info!("turning: the beat is {:.0}% of what was asked for, a Present call takes {:.1} ms", 100.0 / part, now.mean / 1e3),
+            None => tracing::info!("turning: no pictures between MVFG's for now: the card is full, the Present calls take too long"),
         }
     }
 }
 
 /// Whether there are none for now, as the card is full.
 pub(crate) fn rests() -> bool {
-    RESTS.load(Relaxed)
+    LEVEL.load(Relaxed) >= RESTS
+}
+
+/// How long before MVFG's next picture none is shown between: it would be late for a call that takes longer.
+pub(crate) fn room() -> Duration {
+    Duration::from_micros(u64::from(MEAN_US.load(Relaxed)) * 3 / 2).max(Duration::from_millis(2))
 }
 
 /// A beat longer than this share of the time between MVFG's pictures adds none to them.
 pub(crate) const WORTH_IT: f64 = 0.85;
 
-/// The time between two beats, by the screen's rate.
+/// The time between two beats, by the screen's rate and what the card allows.
 pub(crate) fn step(hz: u32) -> Option<Duration> {
     let percent = ASKED.load(Relaxed);
-    (hz != 0 && percent != 0).then(|| Duration::from_secs_f64(100.0 / (f64::from(hz) * f64::from(percent))))
+    (hz != 0 && percent != 0).then(|| Duration::from_secs_f64(100.0 * PARTS[LEVEL.load(Relaxed).min(RESTS - 1)] / (f64::from(hz) * f64::from(percent))))
 }
 
 /// Where the camera of each of a frame's pictures looks, and what it takes to turn one on.
@@ -192,6 +227,16 @@ pub(crate) struct Stands {
     pub(crate) shown: Option<[f64; 2]>,
 }
 
+impl Stands {
+    /// By how much it is turned on `now`, on the way to the one coming.
+    fn toward(&self, now: Instant, coming: Option<(Instant, [f64; 2])>) -> [f64; 2] {
+        let Some((at, look)) = coming else { return self.shown.unwrap_or([0.0; 2]) };
+        let long = at.saturating_duration_since(self.at).as_secs_f64();
+        let share = if long < 1e-4 { 0.0 } else { (now.saturating_duration_since(self.at).as_secs_f64() / long).clamp(0.0, 1.0) };
+        [0, 1].map(|i| (look[i] - self.look[i]) * share)
+    }
+}
+
 /// The even beat the pictures are shown on while the camera turns.
 #[derive(Default)]
 pub(crate) struct Beat {
@@ -202,10 +247,12 @@ pub(crate) struct Beat {
 
 impl Beat {
     /// `coming`: when the picture after `stands` is due, and where it looks. `busy`: the card has not come to the last
-    /// one shown yet.
-    pub(crate) fn next(&mut self, now: Instant, step: Duration, stands: Stands, coming: Option<(Instant, [f64; 2])>, busy: bool) -> Do {
+    /// one shown yet. `room`: so long before the one coming there is none. `hand`: turned on toward this instead, by that
+    /// share ([`crate::smallturns`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn next(&mut self, now: Instant, step: Duration, stands: Stands, coming: Option<(Instant, [f64; 2])>, busy: bool, room: Duration, hand: Option<(f64, [f64; 2])>) -> Do {
         let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
-        if coming.is_some_and(|(_, look)| far(look, stands.look) > SEEN) {
+        if coming.is_some_and(|(_, look)| far(look, stands.look) > SEEN) || hand.is_some_and(|(_, by)| far(by, [0.0; 2]) > SEEN) {
             self.turned = Some(now);
         }
         if self.turned.is_none_or(|at| now.saturating_duration_since(at) > GOES_ON) {
@@ -219,17 +266,13 @@ impl Beat {
         // (By whole steps: one shown late does not put the next ones out of step.)
         let late = now.duration_since(next).as_secs_f64() / step.as_secs_f64();
         self.next = Some(next + step.mul_f64(late.floor() + 1.0));
-        let by = coming.map_or([0.0; 2], |(at, look)| {
-            let long = at.saturating_duration_since(stands.at).as_secs_f64();
-            let share = if long < 1e-4 { 0.0 } else { (now.saturating_duration_since(stands.at).as_secs_f64() / long).clamp(0.0, 1.0) };
-            [0, 1].map(|i| (look[i] - stands.look[i]) * share)
-        });
         // (Nothing known of the next one: as it was last shown.)
-        let by = if coming.is_none() { stands.shown.unwrap_or(by) } else { by };
+        let by = stands.toward(now, coming);
+        let by = hand.map_or(by, |(share, hand)| [0, 1].map(|i| by[i] + (hand[i] - by[i]) * share));
         match stands.shown {
             None => Do::Show(by),
-            Some(_) if busy => Do::Wait(step),
-            Some(was) if far(was, by) < SEEN => if coming.is_some() { Do::Wait(step) } else { Do::Rest },
+            Some(_) if busy || coming.is_some_and(|(at, _)| at < now + room) => Do::Wait(step),
+            Some(was) if far(was, by) < SEEN => if coming.is_some() || hand.is_some() { Do::Wait(step) } else { Do::Rest },
             Some(_) => Do::Show(by),
         }
     }
@@ -551,7 +594,7 @@ mod tests {
                 k += 1;
                 stands = Stands { look: look(k), at: when(k), shown: None };
             }
-            if let Do::Show(by) = beat.next(now, step, stands, Some((when(k + 1), look(k + 1))), busy(out.len())) {
+            if let Do::Show(by) = beat.next(now, step, stands, Some((when(k + 1), look(k + 1))), busy(out.len()), Duration::ZERO, None) {
                 out.push(((now - start).as_secs_f64(), stands.look[0] + by[0], stands.shown.is_none()));
                 stands.shown = Some(by);
             }
@@ -581,30 +624,46 @@ mod tests {
         assert!(out.iter().all(|o| o.2) && (59..=61).contains(&out.len()), "{}", out.len());
     }
 
-    /// Long calls end it, one does not; short ones bring it back, not at once, and later each time.
+    /// Long calls make it slower and end it, one does not; short ones bring it back step by step, not at once.
     #[test]
-    fn it_rests_while_the_calls_are_long() {
-        let (mut calls, mut rests, mut now) = (Calls { mean: 0.0, since: 0, wait: 0 }, false, 100_000_000);
-        let mut call = |ms: f64, seconds: f64| {
-            let mut turned = Vec::new();
+    fn the_beat_goes_by_the_calls() {
+        let (mut calls, mut now) = (Calls { mean: 3_000.0, level: FIRST, since: 0, rests: 0, climbs: 0, climbed: false, long: 0 }, 100_000_000);
+        let mut call = |ms: &dyn Fn(usize) -> f64, seconds: f64| {
+            let mut turned = 0;
             for _ in 0..(seconds * 60.0) as u32 {
                 now += 16_667;
-                let next = calls.next(now, ms * 1e3, rests);
-                if next != rests {
-                    turned.push(next);
-                }
-                rests = next;
+                turned += u32::from(calls.next(now, ms(calls.level) * 1e3));
             }
-            (rests, turned.len())
+            (calls.level, turned)
         };
-        assert_eq!(call(1.0, 2.0), (false, 0));
-        assert_eq!(call(50.0, 0.02), (false, 0));
-        assert_eq!(call(11.0, 1.0), (true, 1));
-        assert_eq!(call(4.0, 30.0), (true, 0));
-        assert_eq!(call(1.0, 3.0), (false, 1));
+        assert_eq!(call(&|_| 3.0, 30.0), (FIRST, 0));
+        assert_eq!(call(&|_| 50.0, 0.02).0, FIRST);
+        assert_eq!(call(&|_| 0.5, 1.0).0, FIRST);
+        assert_eq!(call(&|_| 0.5, 60.0).0, 0);
+        assert_eq!(call(&|_| 12.0, 12.0).0, RESTS);
+        assert_eq!(call(&|_| 4.0, 60.0).0, RESTS);
+        // A card that bears the third of them alone: it finds it, and stays there nearly all the time.
+        let bears = |level: usize| if level < 2 { 9.0 } else { 1.0 };
+        call(&bears, 60.0);
+        let (level, turned) = call(&bears, 600.0);
+        assert!(level == 2 && turned <= 10, "{level} {turned}");
         // Now long, now short, second by second: hardly ever another way.
-        let turned: usize = (0..60).map(|n| call(if n % 2 == 0 { 12.0 } else { 1.0 }, 1.0).1).sum();
-        assert!(turned <= 4, "{turned}");
+        let mut to_and_fro = |seconds: usize| (0..seconds).map(|n| call(&|_| if n % 2 == 0 { 12.0 } else { 1.0 }, 1.0).1).sum::<u32>();
+        let turned = [to_and_fro(120), to_and_fro(600), to_and_fro(600)];
+        println!("other beats in 2, 10 and 10 minutes: {turned:?}");
+        assert!(turned[0] <= 10 && turned[1] <= 10 && turned[2] <= 6, "{turned:?}");
+    }
+
+    /// While the hand turns it, a picture goes by that; and right before MVFG's next none is shown between.
+    #[test]
+    fn it_goes_with_the_hand_and_leaves_room() {
+        let (now, ms) = (Instant::now(), Duration::from_millis);
+        let stands = |shown| Stands { look: [1.0, 0.0], at: now, shown };
+        let coming = |after| Some((now + ms(after), [1.1, 0.0]));
+        assert_eq!(Beat::default().next(now, ms(5), stands(None), coming(16), false, ms(3), Some((1.0, [0.03, 0.01]))), Do::Show([0.03, 0.01]));
+        let half = Beat::default().next(now + ms(8), ms(5), stands(Some([0.0; 2])), coming(16), false, ms(3), Some((0.5, [0.03, 0.0])));
+        assert!(matches!(half, Do::Show([by, _]) if (by - 0.04).abs() < 1e-9), "{half:?}");
+        assert_eq!(Beat::default().next(now + ms(14), ms(5), stands(Some([0.0; 2])), coming(16), false, ms(3), None), Do::Wait(ms(5)));
     }
 
     /// A camera that stands: each picture once, at its time.
@@ -621,9 +680,9 @@ mod tests {
         let (now, mut beat) = (Instant::now(), Beat::default());
         let ms = Duration::from_millis;
         let stands = |shown| Stands { look: [0.0; 2], at: now, shown };
-        assert_eq!(beat.next(now, ms(5), stands(None), Some((now + ms(16), [0.1, 0.0])), false), Do::Show([0.0; 2]));
+        assert_eq!(beat.next(now, ms(5), stands(None), Some((now + ms(16), [0.1, 0.0])), false, Duration::ZERO, None), Do::Show([0.0; 2]));
         let by = [0.03, 0.0];
-        assert_eq!(beat.next(now + ms(5), ms(5), stands(Some(by)), None, false), Do::Rest);
+        assert_eq!(beat.next(now + ms(5), ms(5), stands(Some(by)), None, false, Duration::ZERO, None), Do::Rest);
     }
 
     /// What is far away goes across the picture as the camera turns, and what the camera goes round does not.

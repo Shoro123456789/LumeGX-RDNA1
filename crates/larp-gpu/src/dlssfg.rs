@@ -616,9 +616,6 @@ pub fn turning_status() -> String {
     if running() != Some(Generator::Mvfg) || rate_of(Generator::Mvfg).is_none() || !crate::latecam::wanted() {
         return i18n::text("status.turning_needs").to_owned();
     }
-    if crate::smallturns::wanted() {
-        return i18n::text("status.turning_small").to_owned();
-    }
     if betweens::needs_queue() {
         return i18n::text("status.turning_needs_queue").to_owned();
     }
@@ -2004,19 +2001,25 @@ impl Presenting {
 
     /// How the picture is turned on to where the mouse has the camera now ([`crate::smallturns`]).
     fn with_the_hand(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turn)> {
-        if !crate::smallturns::wanted() {
+        let part = crate::smallturns::part();
+        if part <= 0.0 {
             return None;
         }
         let k = self.turns(host, due)?;
-        let views = due.of.views.as_ref()?;
-        let all = views.lacks.get(k)?.now();
+        let by = Self::hand(due, k)?.map(|v| v * part);
+        if by[0].hypot(by[1]) < 1e-4 {
+            return None;
+        }
+        Some((due.of.pictures.depths[k].clone(), due.of.views.as_ref()?.turn(k, by, self.window.0)?))
+    }
+
+    /// By how much picture `k` is to be turned on for that.
+    fn hand(due: &Due<Source>, k: usize) -> Option<[f64; 2]> {
+        let all = due.of.views.as_ref()?.lacks.get(k)?.now();
         let far = all[0].hypot(all[1]);
         let share = crate::smallturns::share(far);
         crate::smallturns::turned(share * far, far);
-        if far * share < 1e-4 {
-            return None;
-        }
-        Some((due.of.pictures.depths[k].clone(), views.turn(k, all.map(|v| v * share), self.window.0)?))
+        Some(all.map(|v| v * share))
     }
 
     /// The title's own picture of its last frame now, with nothing before it.
@@ -2049,7 +2052,7 @@ impl Presenting {
 
     /// The time between two beats, where the pictures go on one ([`crate::betweens`]): not where MVFG's come as often.
     fn beats(&self) -> Option<Duration> {
-        if !betweens::wanted() || betweens::rests() || !self.line.evenly || crate::smallturns::wanted() {
+        if !betweens::wanted() || betweens::rests() || !self.line.evenly {
             return None;
         }
         let hz = crate::screenrate::hz();
@@ -2103,7 +2106,9 @@ impl Presenting {
         // SAFETY: our fence.
         let busy = self.shows.as_ref().is_some_and(|shows| unsafe { shows.fence.GetCompletedValue() } < shows.sent);
         let mut stands = stay.stands;
-        let wait = match self.beat.next(Instant::now(), step, stands, coming, busy) {
+        let part = crate::smallturns::part();
+        let hand = if part > 0.0 { Self::hand(&stay.due, stay.k).map(|by| (part, by)) } else { None };
+        let wait = match self.beat.next(Instant::now(), step, stands, coming, busy, betweens::room(), hand) {
             betweens::Do::Show(by) => {
                 let turn = (by != [0.0; 2]).then(|| stay.due.of.views.as_ref()?.turn(stay.k, by, self.window.0)).flatten();
                 let own = stands.shown.replace(by).is_none();
@@ -3243,7 +3248,7 @@ pub(crate) fn present(
         let leads: Vec<_> = at.iter().map(|&t| (t, lead.at(t))).collect();
         let led = leads.iter().any(|(_, lead)| lead.iter().any(|v| v.abs() > 5e-5));
         // (A small turn starts with the hand only if the pictures before it can be turned on already.)
-        p.late.after = if led || crate::smallturns::wanted() && lead.free() { 48 } else { p.late.after.saturating_sub(1) };
+        p.late.after = if led || crate::smallturns::part() > 0.0 && lead.free() { 48 } else { p.late.after.saturating_sub(1) };
         if apart && crate::mvfg::camera_on() && p.late.after != 0 {
             phases = all;
             moments = Some(at.iter().map(|&t| t as f32).collect());

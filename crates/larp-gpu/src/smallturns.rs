@@ -1,14 +1,16 @@
-//! Small turns go with the hand ("Match small turns" in the `F10` menu, off by default; to try).
+//! While a weapon is aimed small turns go with the hand ("Match small turns while aiming" in the `F10` menu, off by default;
+//! to try).
 //!
 //! Camera reprojection ([`crate::latecam`]) turns MVFG's pictures on when they are made, and that is some hundred
 //! milliseconds before they are seen. For aiming that is much, and there the turns are small, be they slow or quick: a
 //! picture has nearly all that is needed for them. So as each of MVFG's pictures goes to the screen it is turned on once
-//! more, by what the mouse did since, in the one draw [`crate::betweens`] has for that: small turns whole, and of larger
+//! more, and each one between them, by what the mouse did since, in the one draw [`crate::betweens`] has for that: small turns whole, and of larger
 //! ones less and less ([`share`]), as a picture ends at its edges. A large turn so starts with the hand, slower, and then
 //! goes as it does without this; it never stands and never goes back.
 //!
-//! What the camera goes round, the player, stands. It needs what the turning rate needs, but its pictures are no more than
-//! MVFG's own; while it is on there are none between them.
+//! Only while aiming ([`aims`]): looking around at 14 frames a second, turns were 7 to 10 degrees by the time they were seen.
+//! Nearly all of them began with the hand, dragged and caught up, and that felt wrong. What the camera goes round, the
+//! player, stands. It needs the queue the turning rate needs.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -23,13 +25,41 @@ pub fn ask(on: bool) {
     }
 }
 
+/// The player aims a weapon, and since when (or since when not), microseconds.
+static AIMS: Mutex<(bool, u64)> = Mutex::new((false, 0));
+/// It comes and goes over so long, microseconds.
+const COMES: f64 = 150_000.0;
+
+/// Whether the player aims a weapon now: as often as the pad is read.
+pub fn aims(aims: bool) {
+    let mut now = AIMS.lock().unwrap_or_else(|e| e.into_inner());
+    if now.0 != aims {
+        *now = (aims, crate::inputage::now());
+    }
+}
+
+/// How far the pictures go with the hand now, 0 to 1.
+pub(crate) fn part() -> f64 {
+    if !wanted() {
+        return 0.0;
+    }
+    let (aims, since) = *AIMS.lock().unwrap_or_else(|e| e.into_inner());
+    part_of(aims, crate::inputage::now().saturating_sub(since) as f64)
+}
+
+fn part_of(aims: bool, gone: f64) -> f64 {
+    let x = (gone / COMES).clamp(0.0, 1.0);
+    let x = x * x * (3.0 - 2.0 * x);
+    if aims { x } else { 1.0 - x }
+}
+
 /// Whether it does something: asked for, with the pictures turned on with the mouse and a queue for them.
 pub(crate) fn wanted() -> bool {
     ASKED.load(Relaxed) && crate::latecam::wanted() && crate::presentqueue::own().is_some()
 }
 
 /// Whether it is asked for at all.
-pub(crate) fn asked() -> bool {
+pub fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
@@ -85,7 +115,7 @@ pub(crate) fn say() {
     let [n, whole, far, by] = std::mem::take(&mut *SUMS.lock().unwrap_or_else(|e| e.into_inner()));
     if n > 0.0 {
         tracing::info!(
-            "small turns: {n:.0} pictures turned on as they were shown, {:.0}% of them by all the mouse had done; {:.2} degrees of {:.2} in the mean",
+            "small turns: {n:.0} pictures turned on as they were shown while aiming, {:.0}% of them by all the mouse had done; {:.2} degrees of {:.2} in the mean",
             100.0 * whole / n,
             by / n,
             far / n
@@ -96,6 +126,13 @@ pub(crate) fn say() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_comes_and_goes_softly() {
+        assert_eq!([0.0, COMES, 9e9].map(|t| part_of(true, t)), [0.0, 1.0, 1.0]);
+        assert_eq!([0.0, COMES, 9e9].map(|t| part_of(false, t)), [1.0, 0.0, 0.0]);
+        assert_eq!(part_of(true, 0.5 * COMES), 0.5);
+    }
 
     #[test]
     fn small_turns_are_whole_and_large_ones_neither_stand_nor_go_back() {
