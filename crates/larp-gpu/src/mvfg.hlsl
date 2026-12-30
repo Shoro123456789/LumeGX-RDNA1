@@ -1085,6 +1085,25 @@ float inward(float from_edge, float ends, float size)
     if (any(abs(q - float2(id.xy) - 0.5) > 0.01))
         outImg[id.xy] = frameA.SampleLevel(linearClamp, q / size, 0.0);
 }
+#elif PASS == 15 // ---------------- how deep a made picture is, for crate::betweens (outImg: a third of its size) ----------------
+// The nearest about each place: a thin rim goes with what is before it.
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    outImg.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h)
+        return;
+    const int2 o = int2((float2(id.xy) + 0.5) / float2(w, h) * float2(rsz));
+    float near_ = 0.0;
+    if ((flags & F_SHOW_B) == 0u)
+        for (int i = 0; i < 9; ++i)
+        {
+            const float4 v = lvl[0][clamp(o + int2(i % 3 - 1, i / 3 - 1), int2(0, 0), int2(rsz) - 1)];
+            if (v.w != 0.0)
+                near_ = max(near_, v.z);
+        }
+    outImg[id.xy] = float4(near_, 0.0, 0.0, 0.0);
+}
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {

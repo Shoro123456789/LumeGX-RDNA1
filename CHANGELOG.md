@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 #### Added
 - **To try: camera reprojection for MVFG** (`F10` → Advanced → Quality, off; `LARP_CAMERA_REPROJECTION=medium`). Each picture is drawn from where the mouse has turned the camera by then, so looking around should feel quicker at a low frame rate. It needs MVFG at Auto or a step such as 1.5x, and does nothing for a pad. It rests where the camera is not the mouse's to turn: cutscenes, menus, the map and the weapon wheel. Low, medium and high say how far: higher feels quicker in fast turns and stretches the picture's edges more.
+- **Experimental: a turning rate** (`F10` → Advanced → Quality, off; `LARP_TURNING_RATE=50`). While you turn the camera more pictures are shown than frame generation makes, up to the percentage of your screen's refresh rate you set: the last one again, turned on with the mouse. Only the turn is smoother, not what moves by itself. It needs camera reprojection and **Separate queue for frame generation**.
 
 ## [1.0.17] - 2026-12-28
 

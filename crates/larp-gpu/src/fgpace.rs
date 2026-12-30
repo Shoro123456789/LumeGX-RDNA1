@@ -177,7 +177,7 @@ struct Frame<T> {
 }
 
 /// A picture to show now.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Due<T> {
     pub(crate) shown: Shown,
     /// Our fence's value behind the list that makes it.
@@ -238,18 +238,25 @@ pub(crate) struct Line<T> {
     /// title's lists ([`crate::fgplace`]), which is reached before its time with the
     /// card behind. The clock then goes by when the first was made alone, however late.
     pub(crate) has_place: bool,
+    /// When the picture given out last was due, where it has a moment of its own.
+    pub(crate) timed: Option<Instant>,
     pub(crate) told: Told,
 }
 
 impl<T: Clone> Line<T> {
     pub(crate) fn new() -> Line<T> {
-        Line { frames: VecDeque::new(), cadence: Cadence::new(), evenly: false, even: Even::default(), before: None, looked: None, last: None, has_place: false, told: Told::default() }
+        Line { frames: VecDeque::new(), cadence: Cadence::new(), evenly: false, even: Even::default(), before: None, looked: None, last: None, has_place: false, timed: None, told: Told::default() }
     }
 
     /// The time between the pictures of the oldest frame that waits.
     pub(crate) fn step(&self) -> Duration {
         let shown = self.frames.front().map_or(1, |f| if f.phases.is_some() { f.each } else { f.each + 1 });
         self.cadence.interval() / shown.max(1)
+    }
+
+    /// The time between two of the title's frames.
+    pub(crate) fn interval(&self) -> Duration {
+        self.cadence.interval()
     }
 
     /// Whether one frame more needs the oldest shown out first ([`Line::out`]).
@@ -338,6 +345,16 @@ impl<T: Clone> Line<T> {
         }
     }
 
+    /// The picture that comes next, of a frame whose pictures have moments of their own: when it is due (of a frame not
+    /// made yet by the even steps so far), which it is, and what it is of.
+    pub(crate) fn coming(&self) -> Option<(Instant, usize, &T)> {
+        let frame = self.frames.front()?;
+        let phases = frame.phases?;
+        let from = frame.from.or(self.even.last.map(|(_, next)| next))?;
+        let long = frame.span.unwrap_or(phases.long());
+        Some((from + long.mul_f64(phases.at(frame.past)), frame.past as usize, &frame.of))
+    }
+
     /// The picture that is shown next where the frame's first has been, by its place
     /// among those that wait, 1 the first, and how long after that first it is due, in
     /// parts of the time between two frames: what [`crate::fgplace`] finds a place for.
@@ -421,12 +438,14 @@ impl<T: Clone> Line<T> {
             }
             frame.past += 1;
         }
+        self.timed = Some(at(frame.past));
         self.phase().map_or(Next::Idle, Next::Show)
     }
 
     /// What to do `now`; `made` says whether our fence has reached a value. A
     /// picture returned is out of the line.
     pub(crate) fn next(&mut self, now: Instant, by_card: bool, made: impl Fn(u64) -> bool) -> Next<T> {
+        self.timed = None;
         let next = self.due(now, by_card, made);
         if matches!(next, Next::Show(_)) {
             self.last = Some(now);

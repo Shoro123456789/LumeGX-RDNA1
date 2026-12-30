@@ -86,12 +86,14 @@ const GAIN: usize = 11;
 const PLAYER: usize = 12;
 /// And, last, what there is spread to the edges that a camera turned on uncovers ([`uncovered`]).
 const SPREAD: usize = 13;
-const PASSES: usize = 14;
+/// How deep each made picture is ([`Frame::depths`]).
+const DEPTHS: usize = 14;
+const PASSES: usize = 15;
 /// Before all others where the view is narrow: whether it is one through a scope, and how much larger that shows it.
-const LENS: usize = 14;
+const LENS: usize = 15;
 /// And before that: where the scope's cross is in both frames, and each without it.
-const CROSS: usize = 15;
-const CLEAN: usize = 16;
+const CROSS: usize = 16;
+const CLEAN: usize = 17;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -354,6 +356,9 @@ pub(crate) struct Frame<'a> {
     /// For each of `outputs`, from the clip space of the camera at its moment to that of the one it is to be seen from
     /// ([`crate::latecam`]); none: from the camera at its moment.
     pub turns: &'a [[[f64; 4]; 4]],
+    /// For each of `outputs` a texture that is left with how deep it is ([`crate::betweens`]), in the state of unordered
+    /// access; or none.
+    pub depths: &'a [ID3D12Resource],
     /// How far off what the title's camera goes round is, metres, where that is known ([`crate::latecam`]); else 0.
     pub around: f32,
     /// The view is a narrow one ([`narrow`]): it may be one through a scope.
@@ -454,6 +459,7 @@ fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr:
         CROSS => (12, ""),
         CLEAN => (13, ""),
         SPREAD => (14, ""),
+        DEPTHS => (15, ""),
         REST => (RESOLVE, "#define REST\n"),
         PLAYER => (RESOLVE, "#define PLAYER\n"),
         STANDING => (7, ""),
@@ -1019,6 +1025,30 @@ impl Context {
             D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) }
         }).collect();
 
+        // (And those that write how deep each is.)
+        let deep = f.depths.len().min(count);
+        let first = if deep != 0 { shared.next.fetch_add(deep as u32, Relaxed) } else { 0 };
+        let deeps: Vec<_> = (0..deep).map(|k| {
+            let slot = (first + k as u32) % TABLES * TABLE;
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            for at in 0..SRVS {
+                srv(f.picture, f.format, cpu(at));
+            }
+            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS));
+            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() } },
+            };
+            // SAFETY: a live buffer and a slot of our heap.
+            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
+            for (l, level) in self.levels.iter().enumerate() {
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
+            }
+            uav_tex(&f.depths[k], DXGI_FORMAT_R16_FLOAT, cpu(TABLE - 1));
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) }
+        }).collect();
+
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
         let all_uav = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1115,6 +1145,9 @@ impl Context {
                         dispatch(UP, table, &c, self.level_size[l]);
                     }
                     c.level = 0;
+                }
+                if let Some(&table) = deeps.get(k) {
+                    dispatch(DEPTHS, table, &c, f.size.map(|s| s.div_ceil(crate::betweens::DEPTHS_PART)));
                 }
                 (c.camera, c.camera_at) = (told(from_a.and_then(|m| inverse(&m))), told(from_b.and_then(|m| inverse(&m))));
                 if !show_b {
@@ -1857,6 +1890,7 @@ mod card {
                         jitter: [0.0, 0.0],
                         camera,
                         turns: &[],
+                        depths: &[],
                         around: 0.0,
                         narrow: false,
                         reset: false,
@@ -2046,6 +2080,7 @@ mod card {
                                     jitter: [0.0, 0.0],
                                     camera,
                                     turns: &[],
+                                    depths: &[],
                         around: 0.0,
                         narrow: false,
                                     reset: false,

@@ -246,12 +246,19 @@ pub(crate) struct Lead {
     when: [f64; 2],
     given: [[f64; 2]; 2],
     trust: [[f64; 2]; 2],
+    /// The title's camera at both: to the left (the way round it went on) and up.
+    angles: [[f64; 2]; 2],
     /// The camera's angle up at the later frame.
     up: f64,
     most: f64,
 }
 
 impl Lead {
+    /// Where the camera looks at `t` of the way, turned on by `lead`.
+    pub(crate) fn look(&self, t: f64, lead: [f64; 2]) -> [f64; 2] {
+        [0, 1].map(|i| self.angles[0][i] + (self.angles[1][i] - self.angles[0][i]) * t + lead[i])
+    }
+
     /// At `t` of the way, to the left and up, radians.
     pub(crate) fn at(&self, t: f64) -> [f64; 2] {
         let mix = |a: f64, b: f64| a + (b - a) * t;
@@ -406,7 +413,7 @@ impl Follow {
         // (Never before that frame's own tick.)
         let when = [when[0], when[1].max(mouse.tick as f64).min(mouse.now as f64)];
         self.clock.at = when[1];
-        Lead { mouse, when, given: [shown, shows], trust: [trusted, trust], up: angles[1], most }
+        Lead { mouse, when, given: [shown, shows], trust: [trusted, trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most }
     }
 }
 
