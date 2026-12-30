@@ -1062,17 +1062,39 @@ void carry_b(int2 o)
 }
 #elif PASS == 14 // ---------------- spread: no made-up strip at the edges a camera turned on uncovers ----------------
 // Neither frame has what comes in there: it was the picture beside it, mirrored, a boat with two bows. What there is goes
-// out to the edge instead, wider the nearer to it, within a quarter of the picture or three times what there is not. frameA: the picture as made.
+// out to the edge instead, wider the nearer to it, within a fifth of the picture or two and a half times what there is not. frameA: the picture as made.
 // cam[0]: how far in what there is ends at the left and at the right, each as a line down the picture (at its top, and by
 // how much more a pixel farther down); cam[1]: at the top and at the bottom, along it.
-float inward(float from_edge, float ends, float size)
+// x: how far in; y: how many times as wide what is there gets.
+float2 inward(float from_edge, float ends, float size)
 {
     ends = clamp(ends, 0.0, 0.2 * size);
     if (ends < 0.5)
-        return 0.0;
-    const float k = saturate(1.0 - from_edge / clamp(3.0 * ends, 0.25 * size, 0.42 * size));
-    // (And a pixel and a half past the end, which is mixed.)
-    return (ends + 1.5) * k * k;
+        return float2(0.0, 1.0);
+    const float zone = clamp(2.5 * ends, 0.2 * size, 0.38 * size), k = saturate(1.0 - from_edge / zone), root = sqrt(k);
+    // (And a pixel and a half past the end, which is mixed. Not by k squared: at the edge itself it would get up to three
+    // times as wide, and as soft, instead of twice.)
+    const float by = ends + 1.5;
+    return float2(by * k * root, 1.0 / max(1.0 - 1.5 * by * root / zone, 0.25));
+}
+// The picture at `q`, spread `wide` times: with a bilinear sample it was soft all over, and the softer the wider. As sharp as
+// the picture (Catmull-Rom, as `sharp`), and from one of its pixels to the next no slower for being spread.
+float4 crisp(float2 q, float2 wide)
+{
+    const float2 c = floor(q - 0.5) + 0.5, size = 1.0 / float2(osz);
+    const float2 f = saturate((q - c - 0.5) * (1.0 + 1.5 * (wide - 1.0)) + 0.5), g = 1.0 - f;
+    if (HDR)
+        return frameA.SampleLevel(linearClamp, (c + f) * size, 0.0);
+    const float SH = 0.65;
+    const float2 w0 = -SH * f * g * g, w3 = -SH * g * f * f;
+    const float2 w2 = f * (SH + f * (3.0 - 2.0 * SH + (SH - 2.0) * f)), w12 = 1.0 - w0 - w3;
+    const float2 lo = (c - 1.0) * size, mid = (c + w2 / w12) * size, hi = (c + 2.0) * size;
+    const float4 a = frameA.SampleLevel(linearClamp, mid, 0.0) * (w12.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(lo.x, mid.y), 0.0) * (w0.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(hi.x, mid.y), 0.0) * (w3.x * w12.y)
+        + frameA.SampleLevel(linearClamp, float2(mid.x, lo.y), 0.0) * (w12.x * w0.y)
+        + frameA.SampleLevel(linearClamp, float2(mid.x, hi.y), 0.0) * (w12.x * w3.y);
+    return saturate(a / (w12.x * w12.y + (w0.x + w3.x) * w12.y + w12.x * (w0.y + w3.y)));
 }
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
@@ -1080,10 +1102,12 @@ float inward(float from_edge, float ends, float size)
         return;
     const float2 size = float2(osz);
     float2 q = float2(id.xy) + 0.5;
-    q.x += inward(q.x, cam[0].x + cam[0].y * q.y, size.x) - inward(size.x - q.x, cam[0].z + cam[0].w * q.y, size.x);
-    q.y += inward(q.y, cam[1].x + cam[1].y * q.x, size.y) - inward(size.y - q.y, cam[1].z + cam[1].w * q.x, size.y);
+    const float2 left = inward(q.x, cam[0].x + cam[0].y * q.y, size.x), right = inward(size.x - q.x, cam[0].z + cam[0].w * q.y, size.x);
+    q.x += left.x - right.x;
+    const float2 top = inward(q.y, cam[1].x + cam[1].y * q.x, size.y), bottom = inward(size.y - q.y, cam[1].z + cam[1].w * q.x, size.y);
+    q.y += top.x - bottom.x;
     if (any(abs(q - float2(id.xy) - 0.5) > 0.01))
-        outImg[id.xy] = frameA.SampleLevel(linearClamp, q / size, 0.0);
+        outImg[id.xy] = crisp(q, float2(max(left.y, right.y), max(top.y, bottom.y)));
 }
 #elif PASS == 15 // ---------------- how deep a made picture is, for crate::betweens (outImg: a third of its size) ----------------
 // The nearest about each place: a thin rim goes with what is before it.
