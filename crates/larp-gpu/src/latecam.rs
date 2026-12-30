@@ -303,17 +303,16 @@ impl Clock {
 }
 
 /// Where on the way between two frames a picture's camera stands that would stand at `t`, the camera having turned by `turn`
-/// between them and the picture being `wide` (radians). In a turn that takes it out of most of its picture within a frame
-/// neither frame has what lies halfway: such pictures stand nearer to the frame they are next to.
+/// between them and the picture being `wide` (radians). MVFG makes its pictures from the later frame, with what that lacks
+/// from the earlier one. In a turn that takes the camera out of a third of its picture within a frame, a player close before it, it finds little there, and
+/// stripes and blocks came instead, beside the earlier frame too. Beside the later one there are none: so in such a turn all
+/// the pictures stand near that, the nearer the wider it is. It goes in leaps then, as the title's own frames do.
 pub(crate) fn nearer(t: f64, turn: f64, wide: f64) -> f64 {
-    let part = 0.5 * wide / turn.max(1e-6);
-    if part >= 1.0 {
-        t
-    } else if t < 0.5 {
-        t * part
-    } else {
-        1.0 - (1.0 - t) * part
-    }
+    let turn = turn / wide.max(1e-6);
+    let between = |a: f64, b: f64, from: f64, to: f64| a + (b - a) * ((turn - from) / (to - from)).clamp(0.0, 1.0);
+    // How far from the later frame the first of them may stand, in widths of the picture.
+    let most = if turn <= 0.35 { turn } else if turn <= 0.47 { between(0.35, 0.12, 0.35, 0.47) } else { between(0.12, 0.04, 0.47, 0.7) };
+    if most >= turn { t } else { 1.0 - (1.0 - t) * most / turn }
 }
 
 /// How far the mouse is ahead of the camera on the way from one frame to the next.
@@ -567,6 +566,9 @@ impl Follow {
         // less would start and stand with them.)
         // But little more: with no end to it a sharp turn was turned on by 70 degrees, and its picture was all made up.
         let most = most + (0.02 * went / (long / 1e6)).min(1.5f64.to_radians());
+        // And hardly at all where a frame turns far: a few milliseconds sooner are not seen there, and what comes into view past
+        // the last frame beside the player neither frame has. It was the road mirrored, a V as wide as this.
+        let most = most * (1.0 - 0.7 * ((went.to_degrees() - 12.0) / 18.0).clamp(0.0, 1.0));
         let most = [self.most.replace(most).unwrap_or(most), most];
         Lead { mouse, when, given: [shown, shows], trust: [trusted, self.trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most, counts: [0; 2], each: [0.0; 2] }
     }
@@ -818,15 +820,19 @@ mod tests {
     }
 
     #[test]
-    fn pictures_of_a_wide_turn_stand_by_their_frames() {
-        assert_eq!([0.0, 0.3, 0.5, 1.0].map(|t| nearer(t, 0.5, 1.4)), [0.0, 0.3, 0.5, 1.0]);
-        // 140 degrees in a picture 80 wide: none more than 20 from a frame.
-        let (turn, wide) = (140f64.to_radians(), 80f64.to_radians());
-        for k in 0..=20 {
-            let t = nearer(f64::from(k) / 20.0, turn, wide);
-            assert!(t.min(1.0 - t) * turn <= 20.01f64.to_radians(), "{k}: {t}");
+    fn pictures_of_a_wide_turn_stand_by_the_later_frame() {
+        assert_eq!([0.0, 0.3, 0.5, 1.0].map(|t| nearer(t, 0.48, 1.4)), [0.0, 0.3, 0.5, 1.0]);
+        let wide = 80f64.to_radians();
+        // Of 38 degrees within 10 of it, of 56 and more within 4; the last is that frame itself.
+        for (turn, most) in [(38.0f64, 10.1), (56.1, 3.3), (140.0, 3.3)] {
+            let off = |t: f64| (1.0 - nearer(t, turn.to_radians(), wide)) * turn;
+            assert!(off(0.0) <= most && off(0.5) < off(0.0) && off(1.0) == 0.0, "{turn}: {}", off(0.0));
         }
-        assert_eq!((nearer(0.0, turn, wide), nearer(1.0, turn, wide)), (0.0, 1.0));
+        // And from an even turn into that there is no leap: a little wider a turn, a little nearer.
+        for k in 0..200 {
+            let at = |k: i32| nearer(0.25, f64::from(k).to_radians(), wide);
+            assert!(at(k + 1) >= at(k) - 1e-9 && at(k + 1) - at(k) < 0.11, "{k}");
+        }
     }
 
     /// A picture turned on by what it lacks looks just where the mouse has the camera, whatever it was turned on by before;
