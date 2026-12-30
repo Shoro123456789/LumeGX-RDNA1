@@ -63,6 +63,8 @@ fn most() -> f64 {
 #[derive(Clone, Copy)]
 struct Tick {
     start: u64,
+    /// When the title took the mouse's motion in it.
+    taken: u64,
     block: usize,
     given: [f64; 2],
 }
@@ -78,7 +80,7 @@ struct Given {
 impl Given {
     /// In the tick begun at `start` the camera of `block` was turned by `by`. The title has two cameras that may ask in
     /// one tick, for the same motion: the first one counts.
-    fn looked(&mut self, start: u64, block: usize, by: [f64; 2], each: Option<[f64; 2]>) {
+    fn looked(&mut self, [start, taken]: [u64; 2], block: usize, by: [f64; 2], each: Option<[f64; 2]>) {
         if let Some(each) = each {
             self.each = each;
         }
@@ -86,11 +88,11 @@ impl Given {
             Some(last) if last.start == start && last.block != block => {}
             Some(last) if last.start == start => {
                 self.all = [0, 1].map(|i| self.all[i] + by[i]);
-                last.given = self.all;
+                (last.given, last.taken) = (self.all, taken);
             }
             _ => {
                 self.all = [0, 1].map(|i| self.all[i] + by[i]);
-                self.ticks.push_back(Tick { start, block, given: self.all });
+                self.ticks.push_back(Tick { start, taken, block, given: self.all });
                 while self.ticks.len() > TICKS {
                     self.ticks.pop_front();
                 }
@@ -98,9 +100,9 @@ impl Given {
         }
     }
 
-    /// What the camera had been given by the end of the tick begun at `start`, if it was asked for in it.
-    fn by(&self, start: u64) -> Option<[f64; 2]> {
-        self.ticks.iter().rev().find(|t| t.start == start).map(|t| t.given)
+    /// What the camera had been given by the end of the tick begun at `start`, and when, if it was asked for in it.
+    fn by(&self, start: u64) -> Option<([f64; 2], u64)> {
+        self.ticks.iter().rev().find(|t| t.start == start).map(|t| (t.given, t.taken))
     }
 }
 
@@ -113,6 +115,23 @@ static MOVED: Mutex<VecDeque<(u64, i32, i32)>> = Mutex::new(VecDeque::new());
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For the performance panel: how old the mouse's motion is at a frame's present in the title's own camera and in the one
+/// turned on, and how far apart they look.
+#[derive(Clone, Copy)]
+pub(crate) struct Ages {
+    pub(crate) own: f64,
+    pub(crate) on: f64,
+    pub(crate) degrees: f64,
+}
+
+static AGES: Mutex<Option<(u64, Ages)>> = Mutex::new(None);
+
+/// [`Ages`] in milliseconds, in the mean; none while no frame is turned on.
+pub(crate) fn ages() -> Option<Ages> {
+    let (at, ages) = (*held(&AGES))?;
+    (wanted() && crate::inputage::now().saturating_sub(at) < 1_000_000).then_some(ages)
 }
 
 /// The mouse moved by so many counts, as the title's camera will be given them.
@@ -141,15 +160,16 @@ pub fn looked(block: usize, by: [f32; 2], each: Option<[f32; 2]>) {
     }
     let start = crate::inputage::tick();
     if start != 0 {
-        held(&GIVEN).get_or_insert_default().looked(start, block, by.map(f64::from), each.map(|e| e.map(f64::from)));
+        held(&GIVEN).get_or_insert_default().looked([start, crate::inputage::now()], block, by.map(f64::from), each.map(|e| e.map(f64::from)));
     }
 }
 
 /// The mouse at a present, as angles of the title's camera.
 struct Mouse {
-    /// The time now, microseconds; and of the start of the frame's tick (0: not known).
+    /// The time now, microseconds; and when the frame's tick took its motion (0: not known). That is some 20 ms into the
+    /// tick, by which time the title has done other things in it.
     now: u64,
-    tick: u64,
+    taken: u64,
     /// Whether the title's camera is the mouse's to turn.
     free: bool,
     /// What the camera had been given in that tick, if it asked.
@@ -173,9 +193,9 @@ impl Mouse {
         drop(given);
         Mouse {
             now: crate::inputage::now(),
-            tick,
+            taken: by.map_or(0, |b| b.1),
             free: waiting.is_some(),
-            given: by,
+            given: by.map(|b| b.0),
             all: [all[0] + f64::from(dx) * each[0], all[1] + f64::from(dy) * each[1]],
             lately: held(&MOVED).iter().map(|&(at, dx, dy)| (at, [f64::from(dx) * each[0], f64::from(dy) * each[1]])).collect(),
         }
@@ -218,9 +238,9 @@ impl Mouse {
 struct Clock {
     /// Up to when it was shown; 0: not yet.
     at: f64,
-    /// When the ticks of the title's frames begin, at even steps.
+    /// When the ticks of the title's frames take the mouse's motion, at even steps.
     tick: f64,
-    /// From a tick to its frame's present, in the mean.
+    /// From then to the frame's present, in the mean.
     behind: f64,
     /// Ahead of the title's camera by so much.
     ahead: f64,
@@ -231,7 +251,7 @@ struct Clock {
 /// What a frame is, for [`Clock::next`]; microseconds and radians.
 struct Step {
     now: f64,
-    /// When its tick began, if that is known.
+    /// When its tick took the mouse's motion, if that is known.
     tick: Option<f64>,
     /// How long its pictures are shown for.
     long: f64,
@@ -353,7 +373,29 @@ impl Follow {
     pub(crate) fn present(&mut self, to_world: &M4, long: Duration) -> Lead {
         let lead = self.frame(to_world, Mouse::read(), long.as_secs_f64() * 1e6, most());
         self.said.keep(lead.at(1.0), self.trust, self.late[1], self.around.by);
+        self.tell(&lead, long.as_secs_f64() * 1e3);
         lead
+    }
+
+    /// How old the mouse's motion is at the present now, milliseconds: in the title's camera, and in the one turned on.
+    fn aged(&self, long: f64) -> [f64; 2] {
+        // (While it is not the mouse's to turn, or stands against it, the pictures show the title's own.)
+        let trust = self.trust[0].max(self.trust[1]);
+        let late = self.late[1] * long;
+        let own = self.clock.behind / 1e3 + late;
+        [own, own - trust * ((self.clock.at - self.clock.tick) / 1e3 + late).max(0.0)]
+    }
+
+    fn tell(&self, lead: &Lead, long: f64) {
+        let ([own, on], by) = (self.aged(long), lead.at(1.0));
+        let now = Ages { own, on, degrees: by[0].hypot(by[1]).to_degrees() };
+        let mut ages = held(&AGES);
+        let mean = ages.filter(|a| lead.mouse.now.saturating_sub(a.0) < 1_000_000).map_or(now, |(_, a)| Ages {
+            own: a.own + (now.own - a.own) * 0.15,
+            on: a.on + (now.on - a.on) * 0.15,
+            degrees: a.degrees + (now.degrees - a.degrees) * 0.3,
+        });
+        *ages = Some((lead.mouse.now, mean));
     }
 
     /// What had been given `late` frames before the frame `n` of those kept.
@@ -444,7 +486,7 @@ impl Follow {
         let went = (shows[0] - shown[0]).hypot(shows[1] - shown[1]);
         let when = self.clock.next(Step {
             now: mouse.now as f64,
-            tick: (mouse.tick != 0).then_some(mouse.tick as f64),
+            tick: (mouse.taken != 0).then_some(mouse.taken as f64),
             long,
             late: self.late[1],
             went,
@@ -650,7 +692,7 @@ mod tests {
             let lately = (0..600).map(|k| (((now as u64 - 600 + k) * 1000), [0, 1].map(|i| way((now as u64 - 600 + k) as f64)[i] - way((now as u64 - 601 + k) as f64)[i])));
             let mouse = Mouse {
                 now: (now * 1000.0) as u64,
-                tick: if unknown(n) { 0 } else { (ticks[n].0 * 1000.0) as u64 },
+                taken: if unknown(n) { 0 } else { ((ticks[n].0 + 30.0) * 1000.0) as u64 },
                 free: true,
                 given: (!unknown(n)).then_some(ticks[n].1),
                 all: way(now.floor() - 1.0),
@@ -666,6 +708,21 @@ mod tests {
             own.push(shown);
         }
         (follow, views, own)
+    }
+
+    /// The panel's difference is by how much time the pictures' camera is ahead of the title's in a turn.
+    #[test]
+    fn the_ages_differ_by_what_the_camera_is_ahead() {
+        for (late, most) in [(0, 2.0f64), (1, 2.0), (0, 6.0)] {
+            // 30 degrees a second.
+            let speed = 30f64.to_radians() / 1e3;
+            let (follow, views, own) = played(|t| [speed * t, 0.0], late, most.to_radians(), |_| false);
+            let ahead = (views.last().unwrap()[0] - own.last().unwrap()[0]) / speed;
+            let [was, on] = follow.aged(50.43);
+            println!("late {late}, {most} degrees: {was:.0} ms and {on:.0} ms, ahead by {ahead:.0} ms");
+            // (The ticks of the test's title are uneven by some 10 ms.)
+            assert!((was - on - ahead).abs() < 15.0, "{late} {most}: {was} {on} {ahead}");
+        }
     }
 
     fn evenness(views: &[[f64; 2]]) -> f64 {
@@ -716,7 +773,7 @@ mod tests {
             let tick = 1000.0 + f64::from(n) * LONG + [6.0, -9.0, 3.0, -4.0, 8.0][n as usize % 5];
             let now = tick + 143.0 + if n % 2 == 0 { 18.0 } else { -18.0 };
             let lately = (0..300).map(|k| now.floor() - 599.0 + 2.0 * f64::from(k)).map(|at| ((at * 1000.0) as u64, [way(at) - way(at - 2.0), 0.0])).collect();
-            let mouse = Mouse { now: (now * 1000.0) as u64, tick: (tick * 1000.0) as u64, free: true, given: Some([way(tick), 0.0]), all: [way(now.floor() - 1.0), 0.0], lately };
+            let mouse = Mouse { now: (now * 1000.0) as u64, taken: (tick * 1000.0) as u64, free: true, given: Some([way(tick), 0.0]), all: [way(now.floor() - 1.0), 0.0], lately };
             let lead = follow.frame(&camera(way(tick), 0.0, [0.0; 3], 3.0), mouse, LONG * 1000.0, 2f64.to_radians());
             for t in [0.25, 0.5, 0.75, 1.0] {
                 let by = lead.at(t)[0];
@@ -734,7 +791,7 @@ mod tests {
     #[test]
     fn a_camera_that_does_not_follow_has_no_lead() {
         let mut follow = Follow::default();
-        let mouse = |n: f64, given: bool| Mouse { now: 5_000_000 + (n * 50_000.0) as u64, tick: 0, free: true, given: given.then_some([n * 0.03; 2]), all: [n * 0.03 + 0.02; 2], lately: vec![] };
+        let mouse = |n: f64, given: bool| Mouse { now: 5_000_000 + (n * 50_000.0) as u64, taken: 0, free: true, given: given.then_some([n * 0.03; 2]), all: [n * 0.03 + 0.02; 2], lately: vec![] };
         for n in 0..40 {
             follow.frame(&camera(f64::from(n) * 0.03, 1.2, [0.0; 3], 3.0), mouse(f64::from(n), true), 50_000.0, 0.1);
         }
@@ -759,7 +816,7 @@ mod tests {
                 let stands = (30..50).contains(&n);
                 view += if stands { 0.0 } else { 0.03 };
                 let n = f64::from(n);
-                let mouse = Mouse { now: 5_000_000 + (n * 50_000.0) as u64, tick: 0, free: !(told && stands), given: Some([n * 0.03, 0.0]), all: [n * 0.03 + 0.04, 0.0], lately: vec![] };
+                let mouse = Mouse { now: 5_000_000 + (n * 50_000.0) as u64, taken: 0, free: !(told && stands), given: Some([n * 0.03, 0.0]), all: [n * 0.03 + 0.04, 0.0], lately: vec![] };
                 led.push(follow.frame(&camera(view, 0.0, [0.0; 3], 3.0), mouse, 50_000.0, 0.1).at(1.0)[0]);
             }
             assert!(led[29] > 0.03, "{led:.3?}");
@@ -792,12 +849,12 @@ mod tests {
     #[test]
     fn a_motion_counts_once() {
         let mut given = Given::default();
-        given.looked(5, 1, [0.1, 0.0], Some([0.001, 0.001]));
-        given.looked(5, 2, [0.1, 0.0], None);
-        given.looked(9, 2, [0.0, 0.0], None);
-        given.looked(9, 2, [0.1, 0.2], None);
-        assert_eq!(given.by(5), Some([0.1, 0.0]));
-        assert_eq!(given.by(9), Some([0.2, 0.2]));
+        given.looked([5, 50], 1, [0.1, 0.0], Some([0.001, 0.001]));
+        given.looked([5, 50], 2, [0.1, 0.0], None);
+        given.looked([9, 90], 2, [0.0, 0.0], None);
+        given.looked([9, 90], 2, [0.1, 0.2], None);
+        assert_eq!(given.by(5), Some(([0.1, 0.0], 50)));
+        assert_eq!(given.by(9), Some(([0.2, 0.2], 90)));
         assert_eq!(given.by(7), None);
     }
 }

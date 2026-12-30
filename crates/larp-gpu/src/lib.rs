@@ -133,6 +133,7 @@ mod spared;
 pub mod dlss;
 pub mod betweens;
 pub mod latecam;
+pub mod latetick;
 pub mod dlssfg;
 pub mod ffx;
 mod thrown;

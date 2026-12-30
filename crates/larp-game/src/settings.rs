@@ -94,6 +94,8 @@ pub enum Target {
     CameraReprojection,
     /// Pictures between MVFG's while the camera turns (`larp_gpu::betweens`): percent of the screen's refresh rate.
     TurningRate,
+    /// The game's ticks begin as late as the card allows (`larp_gpu::latetick`): 0 off, 1 on.
+    LateStart,
     /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
     Lighting,
 }
@@ -111,7 +113,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection | Target::TurningRate => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection | Target::TurningRate | Target::LateStart => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -157,6 +159,7 @@ impl Target {
             | Target::ShaderNotice
             | Target::CameraReprojection
             | Target::TurningRate
+            | Target::LateStart
             | Target::Lighting => false,
         }
     }
@@ -880,6 +883,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("40%", 40.0), c("45%", 45.0), c("50%", 50.0), c("55%", 55.0), c("60%", 60.0), c("65%", 65.0), c("70%", 70.0), c("75%", 75.0), c("80%", 80.0), c("85%", 85.0), c("90%", 90.0), c("95%", 95.0), c("100%", 100.0)],
         when: When::Now,
         env: Some("LARP_TURNING_RATE"),
+    },
+    Setting {
+        key: "late_start",
+        page: Page::Untested,
+        label: "Shorter input delay (experimental)",
+        about: "Each frame of the game begins as late as the graphics card can take it, so the mouse, keys and pad in it are newer. It follows your frame rate by itself, with no cap to set. Helps where the graphics card is the limit; does nothing where the processor is, or with a real frame cap.",
+        target: Target::LateStart,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_LATE_START"),
     },
     untested("desired_fps", "Desired frame rate", "The game stores this target separately from the frame rate cap. No game code was found that uses this setting.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "How sharp and detailed shadows from the sun are, such as those of buildings, trees and people.", 0x4a0, Kind::I32, QUALITY, When::Reset),
