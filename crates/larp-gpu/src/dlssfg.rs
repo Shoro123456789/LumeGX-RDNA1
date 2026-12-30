@@ -2003,7 +2003,7 @@ impl Presenting {
     fn with_the_hand(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turn)> {
         let part = crate::smallturns::part();
         if part <= 0.0 {
-            return None;
+            return self.in_time(host, due);
         }
         let k = self.turns(host, due)?;
         let by = Self::hand(due, k)?.map(|v| v * part);
@@ -2011,6 +2011,25 @@ impl Presenting {
             return None;
         }
         Some((due.of.pictures.depths[k].clone(), due.of.views.as_ref()?.turn(k, by, self.window.0)?))
+    }
+
+    /// How a picture that is shown late, as the card or the call before held it, is turned on: to where the camera is by now
+    /// on its way to the next one. Else a turn stands and then leaps. (Also where the card has no room for pictures between.)
+    fn in_time(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turn)> {
+        if !betweens::wanted() {
+            return None;
+        }
+        let (at, now) = (self.line.timed?, Instant::now());
+        if now.saturating_duration_since(at) < betweens::LATE {
+            return None;
+        }
+        let k = self.turns(host, due)?;
+        let views = due.of.views.as_ref()?;
+        let coming = self.line.coming().and_then(|(at, k, of)| Some((at, *of.views.as_ref()?.looks.get(k)?)));
+        let by = betweens::Stands { look: *views.looks.get(k)?, at, shown: None }.late(now, coming)?;
+        betweens::IN_TIME.fetch_add(1, Relaxed);
+        betweens::say(self.line.interval());
+        Some((due.of.pictures.depths[k].clone(), views.turn(k, by, self.window.0)?))
     }
 
     /// By how much picture `k` is to be turned on for that.
@@ -3244,7 +3263,8 @@ pub(crate) fn present(
         let all = phases.map(Phases::all_made);
         let turn = view.turned_from(&earlier);
         let wide = 2.0 * (1.0 / view.to_clip[0][0]).atan();
-        let at: Vec<_> = all.as_ref().map_or(&[][..], Phases::generated).iter().map(|&t| crate::latecam::nearer(f64::from(t), turn, wide)).collect();
+        let far = p.late.around.place().iter().map(|v| v * v).sum::<f64>().sqrt();
+        let at: Vec<_> = all.as_ref().map_or(&[][..], Phases::generated).iter().map(|&t| crate::latecam::nearer(f64::from(t), turn, wide, far)).collect();
         let leads: Vec<_> = at.iter().map(|&t| (t, lead.at(t))).collect();
         let led = leads.iter().any(|(_, lead)| lead.iter().any(|v| v.abs() > 5e-5));
         // (A small turn starts with the hand only if the pictures before it can be turned on already.)
@@ -3253,7 +3273,7 @@ pub(crate) fn present(
             phases = all;
             moments = Some(at.iter().map(|&t| t as f32).collect());
             // (Nor are there any between those of a turn that goes in leaps.)
-            if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.3 * wide {
+            if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.5 * wide {
                 views = Some(Arc::new(betweens::Views {
                     looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
                     lacks: leads.iter().map(|&(t, l)| lead.lacks(t, l)).collect(),

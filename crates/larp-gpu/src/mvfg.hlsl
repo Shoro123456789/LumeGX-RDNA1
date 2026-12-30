@@ -118,6 +118,9 @@ uint cross_at(uint of) { return lens_at() + 1u + 2u * of; }
 uint crossed() { return lens_at() + 5u; }
 // cam as PASS 1 has it, B's to A's: 12.
 uint whole_way(uint i) { return lens_at() + 6u + i; }
+// Whether the camera was told in the frame before, as PASS 1 found then, and as it finds now.
+uint told_before() { return lens_at() + 18u; }
+uint told_now() { return lens_at() + 19u; }
 #ifdef LENS
 static const float lens = asfloat(keys[lens_at()]);
 #define jit (lens * jit)
@@ -204,12 +207,27 @@ float along(float k) { return t / ((1.0 - t) * k + t); }
 // In a flick the title may give motion for another view. PASS 1 then checks the camera against depth instead.
 static const uint camera_mode = keys[rsz.x * rsz.y];
 bool by_depth() { return camera_mode == 3u; }
+// Do A's motion vectors say how things went before it? Not after a flick, whose vectors were for another view: with every
+// place of A taken for one that moves by itself, what A alone shows came apart into dots and smears, in the frame in which
+// the camera stood again or went back.
+#if PASS == 1
+bool older() { return false; }
+#else
+static const bool older_ = (flags & F_OLDER) != 0u && keys[told_before()] == 1u;
+bool older() { return older_; }
+#endif
+// How far off what the camera went round was on the way to A, by that way itself; less than nothing gone, very far.
+float went_round() { return length(float2(camOld[0].z, camOld[1].z)) * min(nearp, farp) / max(length(float2(camOld[0].w, camOld[1].w)), 1e-5); }
 // How far what is at a place of A goes by itself in a frame, beside what the camera makes of it: 0 where it stands still.
 float2 own_way(float2 q, float d)
 {
-    if ((flags & F_OLDER) == 0u || by_depth())
+    if (!older() || by_depth())
         return float2(0.0, 0.0);
-    const float2 own = mA(texA(q)), said = by_camera(camOld, q, d, rszA, rszA).xy - q;
+    const float2 own = mA(texA(q)), was = by_camera(camOld, q, d, rszA, rszA).xy, said = was - q;
+    // (Of what came into view with A the title's vectors say anything. In a turn back that leaves again, seen in A alone, and
+    // came apart into dots and smears: it stands still. But what the camera goes round was in view, wherever the world was.)
+    if ((any(was < 0.0) || any(was >= float2(rszA))) && meters(d) > 1.5 * went_round() + 0.5)
+        return float2(0.0, 0.0);
     return length(own - said) < 0.8 + 0.02 * length(said) ? float2(0.0, 0.0) : said - own;
 }
 bool stands(float2 q, float d) { return all(own_way(q, d) == 0.0); }
@@ -275,7 +293,7 @@ void bent(float4 toT[3], float2 u, float d, float2 m, inout float4 to)
     // (The curve is one on the screen, which the camera turned on leaves behind: only for what keeps its place there.)
     if ((flags & F_LATE) != 0u && !(keys[turns_too()] != 0u && follows_whole(u, m)))
         return;
-    if (any(a < 0.0) || any(a >= float2(rszA)) || (flags & F_OLDER) == 0u || (flags & F_CURVE) == 0u && !follows(toT, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(toT, u, d, rsz, rsz).xy - u)))
+    if (any(a < 0.0) || any(a >= float2(rszA)) || !older() || (flags & F_CURVE) == 0u && !follows(toT, u, (1.0 - t) * m) && !(length((1.0 - t) * m) < 0.5 * length(by_camera(toT, u, d, rsz, rsz).xy - u)))
         return;
     const float zA = meters(rzA(texA(a)));
     if (abs(zA - to.w) > 0.05 * to.w)
@@ -499,7 +517,10 @@ groupshared float seen_[SIZES];
         const bool pivot = known > 0.0 ? known < 4.0 : length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
         const bool lost = (flags & F_NOFLICK) == 0u && same * 6u < seen && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
         // (2: the two frames show next to nothing in common.)
-        keys[rsz.x * rsz.y] = (flags & F_CAMERA) != 0u && seen < 6u ? 2u : same * 2u > seen ? 1u : lost ? 3u : 0u;
+        const uint told = (flags & F_CAMERA) != 0u && seen < 6u ? 2u : same * 2u > seen ? 1u : lost ? 3u : 0u;
+        keys[rsz.x * rsz.y] = told;
+        keys[told_before()] = keys[told_now()];
+        keys[told_now()] = told;
         // Did the player turn with the camera, or go on facing the same way while it went around them? By which of the two
         // the ways of all the parts of them are more alike.
         uint with_it = 0u;
@@ -792,7 +813,7 @@ void note(int2 o)
     // (A blade that has just left a cabin leads back into it, and took it along: the one goes, the other hardly.)
     // (Its own way in this frame: where the camera of time t has it from A, and from B.)
     const float2 goes = float2(length(mA(texA(was))), length(mB(o)));
-    [branch] if ((flags & F_OLDER) != 0u && max(goes.x, goes.y) > float(rsz.y) / 36.0 && min(goes.x, goes.y) < 0.25 * max(goes.x, goes.y))
+    [branch] if (older() && max(goes.x, goes.y) > float(rsz.y) / 36.0 && min(goes.x, goes.y) < 0.25 * max(goes.x, goes.y))
     {
         const float2 own = float2(length(own_way(was, rzA(texA(was)))), length(by_camera(cam, was, rzA(texA(was)), rszA, rsz).xy - by_camera(camAt, float2(o) + 0.5 - jit, d, rsz, rsz).xy));
         if (min(own.x, own.y) < 0.25 * max(own.x, own.y))
@@ -850,7 +871,7 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
         bool moves = any(way != 0.0);
         const bool inside = all(to.xy >= 0.0) && all(to.xy < float2(rsz));
         // (After a cut nothing says yet what moves by itself: all that B shows as well may.)
-        [branch] if ((moves || (flags & F_OLDER) == 0u) && is_in_both(o))
+        [branch] if ((moves || !older()) && is_in_both(o))
             return false;
         // A limb that went behind the body, the side a body turned away: B does not show it, and at time t it is still there.
         // It went on with what is beside it in A and is in B, and as it went before.
@@ -858,7 +879,8 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
         {
             const float zA = meters(d), unit = float(rszA.y) / 720.0;
             const int2 DIRS[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1) };
-            const float2 before = mA(o);
+            // (With no word of how it went before, as all beside it.)
+            const float2 before = older() ? mA(o) : float2(0.0, 0.0);
             float best = 1e30, all_ = 0.0;
             float4 b = float4(0.0, 0.0, 0.0, 0.0); // where the one beside it is in B, how far it went more than before, how deep
             float2 at_b = float2(0.0, 0.0);
@@ -880,7 +902,7 @@ bool place_a(int2 o, float2 u, float d, out float3 at, out float4 v, out bool wi
                     const float zq = meters(rzA(texA(was)));
                     if (w.w <= 0.0 || abs(zq - zA) > 0.15 * zA)
                         continue;
-                    const float2 more = mA(texA(was)) - before;
+                    const float2 more = (older() ? mA(texA(was)) : float2(0.0, 0.0)) - before;
                     if (length(more) > 30.0 * unit && !drives)
                         continue;
                     const float e = (drives ? 0.0 : length(more) / unit) + 200.0 * abs(zq - zA) / zA;
@@ -2039,7 +2061,7 @@ bool made(int2 p)
         covered = (flags & F_NOWHEEL) == 0u && dB0 > v.z * 1.06 && abs(dA0 - dB0) < 0.2 * dA0;
 #ifndef REST
         // Outside a gap only the wheel itself can change this pixel.
-        if (covered && (hole || ((flags & F_OLDER) != 0u && meters(dA0) / meters(dB0) > 0.96)))
+        if (covered && (hole || (older() && meters(dA0) / meters(dB0) > 0.96)))
             return false;
 #endif
     }
@@ -2145,7 +2167,7 @@ bool made(int2 p)
 #ifdef REST
     // Behind the blades of a helicopter in both, its body: what goes on on both sides of a gap, and would be hidden here in
     // both by something nearer.
-    [branch] if (none && knows && (flags & F_OLDER) != 0u && !stands_in_b(here) && !stands((float2(p) + 0.5) / scA, dA0))
+    [branch] if (none && knows && older() && !stands_in_b(here) && !stands((float2(p) + 0.5) / scA, dA0))
         [loop] for (int e = 0; e < 4 && !filled; ++e)
         {
             const float2 d = e == 0 ? float2(1.0, 0.0) : e == 1 ? float2(0.0, 1.0) : float2(0.7, e == 2 ? 0.7 : -0.7);
@@ -2226,7 +2248,7 @@ bool made(int2 p)
     }
     // Right after a cut nothing says yet what moves by itself, and the car one drives stood on the road in pieces: what
     // neither frame leads to is as in B.
-    if (none && knows && (flags & F_OLDER) == 0u)
+    if (none && knows && !older())
     {
         o = b0;
         filled = true;

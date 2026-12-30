@@ -63,7 +63,7 @@ const CONSTANTS: u32 = 61;
 /// the shader).
 fn keys_more(render: [u32; 2], size: [u32; 2]) -> u32 {
     let blocks = |s: [u32; 2], of: u32| s[0].max(1).div_ceil(of) * s[1].max(1).div_ceil(of);
-    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8) + 1 + 5 + 12
+    1 + 24 + 2 * (2 * blocks(render, 8) + 2 * blocks(size, 8) + blocks(size, 16)) + blocks(render, 2) + 1 + 4 * blocks(size, 8) + 1 + 5 + 12 + 2
 }
 
 /// The passes, by the shader's PASS number.
@@ -1238,7 +1238,9 @@ fn uncovered(from: [&M4; 2], size: [u32; 2], depth_inverted: bool) -> [[f64; 2];
 
 /// By how much the pictures are spread to their edges, frame by frame, as [`uncovered`] has it. What a turn uncovers is a
 /// little more in one frame and a little less in the next, as the title's frames take their time: in a slow turn the
-/// picture's sides were seen to swim. So by as much as was needed lately, and less again only slowly.
+/// picture's sides were seen to swim. So by as much as was needed lately, and less again only slowly. But of what a sharp turn
+/// needed next to nothing is kept: at fifteen frames a second the sides stayed drawn out for a second after it, by a sixth
+/// of the picture, the camera long on its way back.
 #[derive(Clone, Copy, Default)]
 struct Ends {
     by: [[f64; 2]; 4],
@@ -1248,11 +1250,17 @@ struct Ends {
 
 impl Ends {
     fn next(&mut self, needed: &[[f64; 2]; 4], size: [u32; 2]) {
-        const HELD: u32 = 8;
+        const HELD: u32 = 4;
         for i in 0..4 {
             let along = 0.5 * f64::from(size[usize::from(i < 2)]);
             let middle = |line: &[f64; 2]| line[0] + line[1] * along;
             let to = needed[i].map(|v| v * 1.15);
+            // (A slow turn's: 0.03 of the picture, and a bit more than now.)
+            let most = (0.03 * f64::from(size[usize::from(i >= 2)])).max(1.5 * middle(&needed[i]));
+            if middle(&self.by[i]) > most {
+                let by = most / middle(&self.by[i]);
+                self.by[i] = self.by[i].map(|v| v * by);
+            }
             let share = if middle(&needed[i]) > middle(&self.by[i]) {
                 self.held[i] = 0;
                 1.0
@@ -1261,7 +1269,7 @@ impl Ends {
                 0.0
             } else {
                 self.held[i] += 1;
-                if self.held[i] > HELD { 0.18 } else { 0.0 }
+                if self.held[i] > HELD { 0.3 } else { 0.0 }
             };
             self.by[i] = [0, 1].map(|k| self.by[i][k] + (to[k] - self.by[i][k]) * share);
         }

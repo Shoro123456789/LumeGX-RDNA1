@@ -203,6 +203,10 @@ impl Views {
 
 /// How far a camera has to go for it to be seen: about a third of a pixel, radians.
 const SEEN: f64 = 2e-4;
+/// Later than this a picture without a beat is turned on for it, and by so much at most (radians): past that a picture's side is
+/// drawn out too far.
+pub(crate) const LATE: Duration = Duration::from_millis(2);
+const MOST_LATE: f64 = 0.07;
 /// The beat goes on for so long after the camera stands.
 const GOES_ON: Duration = Duration::from_millis(150);
 
@@ -228,6 +232,19 @@ pub(crate) struct Stands {
 }
 
 impl Stands {
+    /// By how much it is turned on where there is no beat and it comes to be shown only `now`: `None`, not to be seen. No
+    /// farther than halfway to the one coming, which is not shown sooner for it.
+    pub(crate) fn late(&self, now: Instant, coming: Option<(Instant, [f64; 2])>) -> Option<[f64; 2]> {
+        let (at, look) = coming?;
+        let long = at.saturating_duration_since(self.at).as_secs_f64();
+        if long < 1e-3 {
+            return None;
+        }
+        let share = (now.saturating_duration_since(self.at).as_secs_f64() / long).min(0.5);
+        let by = [0, 1].map(|i| (look[i] - self.look[i]) * share);
+        (by[0].hypot(by[1]) > SEEN && by[0].hypot(by[1]) < MOST_LATE).then_some(by)
+    }
+
     /// By how much it is turned on `now`, on the way to the one coming.
     fn toward(&self, now: Instant, coming: Option<(Instant, [f64; 2])>) -> [f64; 2] {
         let Some((at, look)) = coming else { return self.shown.unwrap_or([0.0; 2]) };
@@ -282,6 +299,8 @@ impl Beat {
 pub(crate) static BETWEEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TURNED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BUSY: AtomicU64 = AtomicU64::new(0);
+/// Those shown late that were turned on for it.
+pub(crate) static IN_TIME: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CALLED_US: AtomicU64 = AtomicU64::new(0);
 
 /// A line in the log every 15 s with some.
@@ -293,13 +312,13 @@ pub(crate) fn say(step: Duration) {
         return;
     }
     *at = Some(now);
-    let [between, turned, busy, us] = [&BETWEEN, &TURNED, &BUSY, &CALLED_US].map(|v| v.swap(0, Relaxed));
-    if between + turned == 0 {
+    let [between, turned, busy, us, in_time] = [&BETWEEN, &TURNED, &BUSY, &CALLED_US, &IN_TIME].map(|v| v.swap(0, Relaxed));
+    if between + turned + in_time == 0 {
         return;
     }
     tracing::info!(
         "turning: {between} pictures shown between MVFG's and {turned} of MVFG's turned to the beat in the last 15 s, a beat {:.1} ms; {busy} beats \
-         left out as the card was behind; Present calls between {:.2} ms each",
+         left out as the card was behind; Present calls between {:.2} ms each; without a beat {in_time} shown late and turned on for it",
         step.as_secs_f64() * 1e3,
         us as f64 / 1e3 / between.max(1) as f64
     );
@@ -716,6 +735,20 @@ mod tests {
         let out = shown(Duration::from_millis(5), 0.0, |_| false);
         assert!(out.iter().all(|o| o.2 && o.1 == 0.0) && (59..=61).contains(&out.len()));
         assert!(out.iter().enumerate().all(|(k, o)| (o.0 - k as f64 / 60.0).abs() < 1.2e-4));
+    }
+
+    /// A picture shown late looks where the camera is by then, but never past halfway to the next.
+    #[test]
+    fn a_late_picture_is_turned_on_for_it() {
+        let at = Instant::now();
+        let ms = Duration::from_millis;
+        let stands = Stands { look: [0.1, 0.0], at, shown: None };
+        let coming = Some((at + ms(16), [0.14, 0.0]));
+        let by = |late| stands.late(at + ms(late), coming).map_or(0.0, |by| by[0]);
+        assert!((by(4) - 0.01).abs() < 1e-9 && (by(12) - 0.02).abs() < 1e-9, "{} {}", by(4), by(12));
+        assert_eq!(stands.late(at + ms(4), None), None);
+        assert_eq!(stands.late(at + ms(4), Some((at + ms(16), [0.1, 0.0]))), None);
+        assert_eq!(stands.late(at + ms(4), Some((at + ms(16), [2.0, 0.0]))), None);
     }
 
     /// Nothing known of the next picture: the one that stands is shown once more at the most, and never turned back.

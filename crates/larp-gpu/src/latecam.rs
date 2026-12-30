@@ -303,15 +303,18 @@ impl Clock {
 }
 
 /// Where on the way between two frames a picture's camera stands that would stand at `t`, the camera having turned by `turn`
-/// between them and the picture being `wide` (radians). MVFG makes its pictures from the later frame, with what that lacks
-/// from the earlier one. In a turn that takes the camera out of a third of its picture within a frame, a player close before it, it finds little there, and
-/// stripes and blocks came instead, beside the earlier frame too. Beside the later one there are none: so in such a turn all
-/// the pictures stand near that, the nearer the wider it is. It goes in leaps then, as the title's own frames do.
-pub(crate) fn nearer(t: f64, turn: f64, wide: f64) -> f64 {
+/// between them and the picture being `wide` (radians), round something `far` metres before it. What lay behind that, the
+/// player, in one frame is past the other's side after a wide turn: neither shows it, and stripes and blocks came instead,
+/// a strip as wide as the player looks. From two metres and more that is little, and the turn stays even up to six tenths of
+/// the picture a frame; over a shoulder it is a quarter of the picture, from a third on. Past that the pictures stand
+/// nearer to the later frame, the nearer the wider the turn. (All of them close to it from a third on, as it was, the
+/// camera stood for a frame and leapt, stood and leapt: at fifteen frames a second worse than the strip.)
+pub(crate) fn nearer(t: f64, turn: f64, wide: f64, far: f64) -> f64 {
     let turn = turn / wide.max(1e-6);
     let between = |a: f64, b: f64, from: f64, to: f64| a + (b - a) * ((turn - from) / (to - from)).clamp(0.0, 1.0);
     // How far from the later frame the first of them may stand, in widths of the picture.
-    let most = if turn <= 0.35 { turn } else if turn <= 0.47 { between(0.35, 0.12, 0.35, 0.47) } else { between(0.12, 0.04, 0.47, 0.7) };
+    let even = 0.35 + 0.25 * ((far - 1.4) / 0.6).clamp(0.0, 1.0);
+    let most = if turn <= even { turn } else if turn <= even + 0.3 { between(even, 0.2, even, even + 0.3) } else { between(0.2, 0.08, even + 0.3, even + 0.6) };
     if most >= turn { t } else { 1.0 - (1.0 - t) * most / turn }
 }
 
@@ -821,16 +824,19 @@ mod tests {
 
     #[test]
     fn pictures_of_a_wide_turn_stand_by_the_later_frame() {
-        assert_eq!([0.0, 0.3, 0.5, 1.0].map(|t| nearer(t, 0.48, 1.4)), [0.0, 0.3, 0.5, 1.0]);
         let wide = 80f64.to_radians();
-        // Of 38 degrees within 10 of it, of 56 and more within 4; the last is that frame itself.
-        for (turn, most) in [(38.0f64, 10.1), (56.1, 3.3), (140.0, 3.3)] {
-            let off = |t: f64| (1.0 - nearer(t, turn.to_radians(), wide)) * turn;
+        // Even up to 48 degrees, over a shoulder up to 28.
+        for (turn, far) in [(47.0f64, 2.3), (27.0, 1.3), (27.0, 0.0)] {
+            assert_eq!([0.0, 0.3, 0.5, 1.0].map(|t| nearer(t, turn.to_radians(), wide, far)), [0.0, 0.3, 0.5, 1.0]);
+        }
+        // Of wider ones within so many degrees of it; the last is that frame itself.
+        for (turn, far, most) in [(72.1f64, 2.3, 16.1), (140.0, 2.3, 6.5), (52.1, 1.3, 16.1), (77.0, 1.3, 6.5)] {
+            let off = |t: f64| (1.0 - nearer(t, turn.to_radians(), wide, far)) * turn;
             assert!(off(0.0) <= most && off(0.5) < off(0.0) && off(1.0) == 0.0, "{turn}: {}", off(0.0));
         }
         // And from an even turn into that there is no leap: a little wider a turn, a little nearer.
         for k in 0..200 {
-            let at = |k: i32| nearer(0.25, f64::from(k).to_radians(), wide);
+            let at = |k: i32| nearer(0.25, f64::from(k).to_radians(), wide, 2.3);
             assert!(at(k + 1) >= at(k) - 1e-9 && at(k + 1) - at(k) < 0.11, "{k}");
         }
     }
