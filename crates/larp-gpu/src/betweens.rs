@@ -351,6 +351,47 @@ float2 way(float2 u, float rz)
     const float3 off = (float3(p.xy * lens.xy * z, -z) - around.xyz) * float3(1.0, 0.6, 1.0);
     return (now - u) * smoothstep(around.w, 1.6 * around.w, length(off));
 }
+// What stands as the camera turns, the player, had something behind it that comes into view on one side now, and no picture has
+// it. Shown there as it was, the traffic lights beside the player stood there twice, in a strip as wide as the turn that
+// flickered with it. So what is beside the player stays at their side and is drawn out from there, less and less: the part of
+// its way that a place goes, 0 where it stands itself.
+bool stands(float2 u, float far)
+{
+    const float rz = depth_at(u);
+    return rz > 0.0 && length(way(u, rz) * size) < 0.25 * far;
+}
+float beside(float2 u)
+{
+    const float2 g = way(u, 0.0);
+    const float far = length(g * size);
+    if (far < 0.5)
+        return 1.0;
+    if (stands(u, far))
+        return 0.0;
+    // Back along the way, so many times as far as it goes, by steps no wider than a hand.
+    const float reach = 2.0;
+    const int steps = clamp(int(ceil(reach * far / 14.0)), 2, 28);
+    float free = 0.0;
+    [loop] for (int i = 1; i <= steps; ++i)
+    {
+        const float at = reach * i / steps;
+        if (stands(u - g * at, far))
+        {
+            float on = at;
+            [unroll] for (int k = 0; k < 4; ++k)
+            {
+                const float mid = 0.5 * (free + on);
+                if (stands(u - g * mid, far))
+                    on = mid;
+                else
+                    free = mid;
+            }
+            return max(0.5 * (free + on) / reach, 1e-3);
+        }
+        free = at;
+    }
+    return 1.0;
+}
 float4 sharp(float2 u)
 {
     // Catmull-Rom in five samples: a bilinear one would blur each picture shown between.
@@ -368,15 +409,18 @@ float4 sharp(float2 u)
 float4 turned(float4 pos : SV_Position) : SV_Target
 {
     const float2 u = pos.xy / size;
+    const float part = beside(u);
+    if (part <= 0.0)
+        return picture.Load(int3(pos.xy, 0));
     // Which place of the picture comes here: sought from what is here now, and from what is far away.
-    float2 a = u, b = u - way(u, 0.0);
-    float2 ga = way(a, depth_at(a)), gb = way(b, depth_at(b));
+    float2 a = u, b = u - part * way(u, 0.0);
+    float2 ga = part * way(a, depth_at(a)), gb = part * way(b, depth_at(b));
     [unroll] for (int i = 0; i < 2; ++i)
     {
         a = u - ga;
         b = u - gb;
-        ga = way(a, depth_at(a));
-        gb = way(b, depth_at(b));
+        ga = part * way(a, depth_at(a));
+        gb = part * way(b, depth_at(b));
     }
     const float2 ea = (a + ga - u) * size, eb = (b + gb - u) * size;
     const bool is_a = length(ea) < 1.0 + 0.15 * length(ga * size), is_b = length(eb) < 1.0 + 0.15 * length(gb * size);
