@@ -96,6 +96,8 @@ pub enum Target {
     TurningRate,
     /// The game's ticks begin as late as the card allows (`larp_gpu::latetick`): 0 off, 1 on.
     LateStart,
+    /// Small turns of the mouse are shown as they are made (`larp_gpu::smallturns`): 0 off, 1 on.
+    SmallTurns,
     /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
     Lighting,
 }
@@ -113,7 +115,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection | Target::TurningRate | Target::LateStart => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection | Target::TurningRate | Target::LateStart | Target::SmallTurns => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -160,6 +162,7 @@ impl Target {
             | Target::CameraReprojection
             | Target::TurningRate
             | Target::LateStart
+            | Target::SmallTurns
             | Target::Lighting => false,
         }
     }
@@ -883,6 +886,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("40%", 40.0), c("45%", 45.0), c("50%", 50.0), c("55%", 55.0), c("60%", 60.0), c("65%", 65.0), c("70%", 70.0), c("75%", 75.0), c("80%", 80.0), c("85%", 85.0), c("90%", 90.0), c("95%", 95.0), c("100%", 100.0)],
         when: When::Now,
         env: Some("LARP_TURNING_RATE"),
+    },
+    Setting {
+        key: "small_turns",
+        page: Page::Untested,
+        label: "Match small turns (experimental)",
+        about: "For aiming: each picture is turned with your newest mouse movement right before it is shown, so small turns, slow or quick, go with your hand. Large turns go as they do without it. Mouse only. Needs camera reprojection, and the separate queue for frame generation. The turning rate rests while it is on.",
+        target: Target::SmallTurns,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_SMALL_TURNS"),
     },
     Setting {
         key: "late_start",

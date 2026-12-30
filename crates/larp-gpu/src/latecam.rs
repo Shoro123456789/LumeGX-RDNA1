@@ -16,7 +16,7 @@
 //! cutscene, or where it can look no farther up. It comes and goes over some frames. A pad's stick is not looked at.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -113,6 +113,9 @@ static WAITING: OnceLock<fn() -> Option<(i32, i32)>> = OnceLock::new();
 /// The mouse's motion lately: when, and its counts.
 static MOVED: Mutex<VecDeque<(u64, i32, i32)>> = Mutex::new(VecDeque::new());
 
+/// All the mouse's counts so far.
+static COUNTS: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -139,6 +142,8 @@ pub fn moved(dx: i32, dy: i32) {
     if !wanted() {
         return;
     }
+    COUNTS[0].fetch_add(dx.into(), Relaxed);
+    COUNTS[1].fetch_add(dy.into(), Relaxed);
     let now = crate::inputage::now();
     let mut all = held(&MOVED);
     while all.front().is_some_and(|m| m.0 + REMEMBERED < now) || all.len() >= 8192 {
@@ -323,12 +328,57 @@ pub(crate) struct Lead {
     up: f64,
     /// The most it is turned on by, at both.
     most: [f64; 2],
+    /// The mouse's counts by then, and radians for each.
+    counts: [i64; 2],
+    each: [f64; 2],
+}
+
+/// What a picture lacks of the mouse's motion, for [`crate::smallturns`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Lacks {
+    /// What it lacked of the motion there was as it was made, and how far each angle follows the mouse.
+    by: [f64; 2],
+    trust: [f64; 2],
+    counts: [i64; 2],
+    each: [f64; 2],
+    /// Where it looks, up.
+    up: f64,
+}
+
+impl Lacks {
+    /// By how much it is to be turned on to look where the mouse has the camera now, radians; nothing where the camera is not
+    /// the mouse's to turn.
+    pub(crate) fn now(&self) -> [f64; 2] {
+        if WAITING.get().is_some_and(|read| read().is_none()) {
+            return [0.0; 2];
+        }
+        self.by_counts([0, 1].map(|i| COUNTS[i].load(Relaxed)))
+    }
+
+    fn by_counts(&self, counts: [i64; 2]) -> [f64; 2] {
+        let by = [0, 1].map(|i| (self.by[i] + (counts[i] - self.counts[i]) as f64 * self.each[i]) * self.trust[i]);
+        [by[0], by[1].clamp((-1.4 - self.up).min(0.0), (1.4 - self.up).max(0.0))]
+    }
 }
 
 impl Lead {
+    /// Whether the camera is the mouse's to turn.
+    pub(crate) fn free(&self) -> bool {
+        self.mouse.free
+    }
+
     /// Where the camera looks at `t` of the way, turned on by `lead`.
     pub(crate) fn look(&self, t: f64, lead: [f64; 2]) -> [f64; 2] {
         [0, 1].map(|i| self.angles[0][i] + (self.angles[1][i] - self.angles[0][i]) * t + lead[i])
+    }
+
+    /// What the picture at `t` of the way, turned on by `lead`, lacks of the mouse's motion.
+    pub(crate) fn lacks(&self, t: f64, lead: [f64; 2]) -> Lacks {
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let trust = [0, 1].map(|i| mix(self.trust[0][i], self.trust[1][i]));
+        // (What is shown of a camera that does not follow is its own: there is nothing to put right by the part not trusted.)
+        let by = [0, 1].map(|i| self.mouse.all[i] - mix(self.given[0][i], self.given[1][i]) - lead[i] / trust[i].max(0.2));
+        Lacks { by, trust, counts: self.counts, each: self.each, up: self.look(t, lead)[1] }
     }
 
     /// At `t` of the way, to the left and up, radians.
@@ -388,7 +438,10 @@ impl Follow {
     /// The frame at the present now: its camera's rows to the world (right, up, back, place). `long`: how long its pictures
     /// are shown for.
     pub(crate) fn present(&mut self, to_world: &M4, long: Duration) -> Lead {
-        let lead = self.frame(to_world, Mouse::read(), long.as_secs_f64() * 1e6, most());
+        let mouse = Mouse::read();
+        let counts = [0, 1].map(|i| COUNTS[i].load(Relaxed));
+        let each = held(&GIVEN).as_ref().map_or([0.0; 2], |g| g.each);
+        let lead = Lead { counts, each, ..self.frame(to_world, mouse, long.as_secs_f64() * 1e6, most()) };
         self.said.keep(lead.at(1.0), self.trust, self.late[1], self.around.by);
         self.tell(&lead, long.as_secs_f64() * 1e3);
         lead
@@ -515,7 +568,7 @@ impl Follow {
         // But little more: with no end to it a sharp turn was turned on by 70 degrees, and its picture was all made up.
         let most = most + (0.02 * went / (long / 1e6)).min(1.5f64.to_radians());
         let most = [self.most.replace(most).unwrap_or(most), most];
-        Lead { mouse, when, given: [shown, shows], trust: [trusted, self.trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most }
+        Lead { mouse, when, given: [shown, shows], trust: [trusted, self.trust], angles: [last.map_or(angles, |l| l.0), angles], up: angles[1], most, counts: [0; 2], each: [0.0; 2] }
     }
 }
 
@@ -643,6 +696,7 @@ impl Said {
         if self.at.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() < 15 {
             return;
         }
+        crate::smallturns::say();
         if self.led != 0 {
             tracing::info!(
                 "MVFG: turned on with the mouse in {} of {} frames, by {:.2} degrees in the mean and {:.2} at most; the camera follows the mouse {:.0}% across and {:.0}% up, {late:.1} frames late, round something {:.1} m before it, {:.1} to its right and {:.1} up",
@@ -773,6 +827,37 @@ mod tests {
             assert!(t.min(1.0 - t) * turn <= 20.01f64.to_radians(), "{k}: {t}");
         }
         assert_eq!((nearer(0.0, turn, wide), nearer(1.0, turn, wide)), (0.0, 1.0));
+    }
+
+    /// A picture turned on by what it lacks looks just where the mouse has the camera, whatever it was turned on by before;
+    /// and one of a camera that does not follow is not turned.
+    #[test]
+    fn what_a_picture_lacks_brings_it_to_the_mouse() {
+        const EACH: f64 = 0.0005;
+        let way = |ms: f64| 0.2 * (ms / 90.0).sin();
+        for follows in [true, false] {
+            let (mut follow, mut was) = (Follow::default(), 0.0);
+            for n in 0..60 {
+                let tick = 1000.0 + f64::from(n) * 55.0 + [6.0, -9.0, 3.0, -4.0, 8.0][n as usize % 5];
+                let now = tick + 70.0;
+                let lately = (0..300).map(|k| now - 598.0 + 2.0 * f64::from(k)).map(|at| ((at * 1000.0) as u64, [way(at) - way(at - 2.0), 0.0])).collect();
+                let mouse = Mouse { now: (now * 1000.0) as u64, taken: (tick * 1000.0) as u64, free: true, given: Some([way(tick), 0.0]), all: [way(now), 0.0], lately };
+                let own = if follows { way(tick) } else { 0.3 };
+                let lead = Lead { counts: [40, 7], each: [EACH; 2], ..follow.frame(&camera(own, 0.0, [0.0; 3], 3.0), mouse, 55_000.0, 2f64.to_radians()) };
+                for t in [0.2, 0.6, 1.0] {
+                    let by = lead.at(t);
+                    // The mouse went on by 30 counts until the picture was shown.
+                    let more = lead.lacks(t, by).by_counts([70, 7])[0];
+                    let look = was + (own - was) * t + by[0] + more;
+                    if n > 20 && follows {
+                        assert!((look - way(now) - 30.0 * EACH).abs() < 1e-6, "{n} {t}: {look} {}", way(now));
+                    } else if n > 20 {
+                        assert!((look - 0.3).abs() < 1e-6, "{n} {t}: {look}");
+                    }
+                }
+                was = own;
+            }
+        }
     }
 
     fn evenness(views: &[[f64; 2]]) -> f64 {

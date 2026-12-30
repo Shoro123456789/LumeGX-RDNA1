@@ -119,6 +119,8 @@ pub(crate) fn step(hz: u32) -> Option<Duration> {
 pub(crate) struct Views {
     /// To the left about the world's upright (the way round it went on), and up; radians.
     pub(crate) looks: Vec<[f64; 2]>,
+    /// What each lacks of the mouse's motion.
+    pub(crate) lacks: Vec<crate::latecam::Lacks>,
     /// What the camera goes round, in its space (right, up, back), metres.
     pub(crate) around: [f64; 3],
     pub(crate) to_clip: M4,
@@ -631,7 +633,7 @@ mod tests {
         let to_clip: M4 = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, near, 0.0]];
         let from_clip: M4 = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / near], [0.0, 0.0, -1.0, 0.0]];
         let around = [-0.4, 0.2, -3.0];
-        let views = Views { looks: vec![[1.0, 0.3]], around, to_clip, from_clip, planes: [0.1, 1e7], depth_inverted: true };
+        let views = Views { looks: vec![[1.0, 0.3]], lacks: vec![], around, to_clip, from_clip, planes: [0.1, 1e7], depth_inverted: true };
         let turn = views.turn(0, [0.01, 0.0], [2560, 1440]).unwrap();
         let goes = |v: [f64; 3]| {
             let clip = [sx * v[0], sy * v[1], near, -v[2]].map(|c| (c / -v[2]) as f32);

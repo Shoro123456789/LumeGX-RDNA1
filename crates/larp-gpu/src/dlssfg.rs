@@ -616,6 +616,9 @@ pub fn turning_status() -> String {
     if running() != Some(Generator::Mvfg) || rate_of(Generator::Mvfg).is_none() || !crate::latecam::wanted() {
         return i18n::text("status.turning_needs").to_owned();
     }
+    if crate::smallturns::wanted() {
+        return i18n::text("status.turning_small").to_owned();
+    }
     if betweens::needs_queue() {
         return i18n::text("status.turning_needs_queue").to_owned();
     }
@@ -629,6 +632,20 @@ pub fn turning_status() -> String {
         return i18n::text("status.turning_rests").to_owned();
     }
     i18n::format("status.turning_rate", &[&rate, &hz])
+}
+
+/// The same of small turns that go with the hand ([`crate::smallturns`]).
+pub fn small_turns_status() -> String {
+    use larp_core::i18n;
+    if !crate::smallturns::asked() {
+        String::new()
+    } else if running() != Some(Generator::Mvfg) || rate_of(Generator::Mvfg).is_none() || !crate::latecam::wanted() {
+        i18n::text("status.turning_needs").to_owned()
+    } else if !crate::smallturns::wanted() {
+        i18n::text("status.turning_needs_queue").to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// For the settings menu: whether the generator that is chosen, or taken with none
@@ -1975,13 +1992,31 @@ impl Presenting {
     /// its Present call took.
     fn show(&mut self, host: &Host, due: &Due<Source>) -> Duration {
         self.leave();
-        let took = self.put(host, due, None);
+        let turn = self.with_the_hand(host, due);
+        let took = self.put(host, due, turn);
         if due.last
             && let Some(own) = presentqueue::own()
         {
             own.give_back(due.of.free_at);
         }
         took
+    }
+
+    /// How the picture is turned on to where the mouse has the camera now ([`crate::smallturns`]).
+    fn with_the_hand(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turn)> {
+        if !crate::smallturns::wanted() {
+            return None;
+        }
+        let k = self.turns(host, due)?;
+        let views = due.of.views.as_ref()?;
+        let all = views.lacks.get(k)?.now();
+        let far = all[0].hypot(all[1]);
+        let share = crate::smallturns::share(far);
+        crate::smallturns::turned(share * far, far);
+        if far * share < 1e-4 {
+            return None;
+        }
+        Some((due.of.pictures.depths[k].clone(), views.turn(k, all.map(|v| v * share), self.window.0)?))
     }
 
     /// The title's own picture of its last frame now, with nothing before it.
@@ -2014,7 +2049,7 @@ impl Presenting {
 
     /// The time between two beats, where the pictures go on one ([`crate::betweens`]): not where MVFG's come as often.
     fn beats(&self) -> Option<Duration> {
-        if !betweens::wanted() || betweens::rests() || !self.line.evenly {
+        if !betweens::wanted() || betweens::rests() || !self.line.evenly || crate::smallturns::wanted() {
             return None;
         }
         let hz = crate::screenrate::hz();
@@ -2384,7 +2419,7 @@ impl Presenting {
                 HELD_BACK.fetch_add(1, Relaxed);
             }
         }
-        let deep = betweens::wanted() && running() == Some(Generator::Mvfg);
+        let deep = (betweens::wanted() || crate::smallturns::wanted()) && running() == Some(Generator::Mvfg);
         if let Some(set) = &self.sets[self.at]
             && let p = &set.pictures
             && p.made_for == key
@@ -3207,7 +3242,8 @@ pub(crate) fn present(
         let at: Vec<_> = all.as_ref().map_or(&[][..], Phases::generated).iter().map(|&t| crate::latecam::nearer(f64::from(t), turn, wide)).collect();
         let leads: Vec<_> = at.iter().map(|&t| (t, lead.at(t))).collect();
         let led = leads.iter().any(|(_, lead)| lead.iter().any(|v| v.abs() > 5e-5));
-        p.late.after = if led { 48 } else { p.late.after.saturating_sub(1) };
+        // (A small turn starts with the hand only if the pictures before it can be turned on already.)
+        p.late.after = if led || crate::smallturns::wanted() && lead.free() { 48 } else { p.late.after.saturating_sub(1) };
         if apart && crate::mvfg::camera_on() && p.late.after != 0 {
             phases = all;
             moments = Some(at.iter().map(|&t| t as f32).collect());
@@ -3215,6 +3251,7 @@ pub(crate) fn present(
             if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.3 * wide {
                 views = Some(Arc::new(betweens::Views {
                     looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
+                    lacks: leads.iter().map(|&(t, l)| lead.lacks(t, l)).collect(),
                     around: p.late.around.place(),
                     to_clip: view.to_clip,
                     from_clip: view.from_clip,

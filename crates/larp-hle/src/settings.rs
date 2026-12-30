@@ -547,7 +547,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::CameraReprojection | Target::TurningRate => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
-        Target::AntiLag2 | Target::LateStart => match text.trim() {
+        Target::AntiLag2 | Target::LateStart | Target::SmallTurns => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -620,6 +620,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CameraReprojection => larp_gpu::latecam::ask(value.unwrap_or(0.0) as u32),
         Target::TurningRate => larp_gpu::betweens::ask(value.unwrap_or(0.0) as u32),
         Target::LateStart => larp_gpu::latetick::ask(value == Some(1.0)),
+        Target::SmallTurns => larp_gpu::smallturns::ask(value == Some(1.0)),
         Target::RealFrameCap => larp_gpu::frame::real::set(value.unwrap_or(0.0) as u32),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask_rate(value.unwrap_or(0.0));
@@ -785,6 +786,7 @@ fn ours_status(target: Target) -> String {
         Target::CameraReprojection => larp_gpu::dlssfg::reprojection_status(),
         Target::TurningRate => larp_gpu::dlssfg::turning_status(),
         Target::LateStart => larp_gpu::latetick::status(),
+        Target::SmallTurns => larp_gpu::dlssfg::small_turns_status(),
         Target::DarnerMouse if crate::nativekeys::chosen() => "stays off: LARP_CONTROLS=native has the keys and the mouse".to_owned(),
         Target::DarnerMouse => String::new(),
         Target::Language
@@ -1586,6 +1588,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CameraReprojection
             | Target::TurningRate
             | Target::LateStart
+            | Target::SmallTurns
             | Target::Lighting => None,
         }
     }
@@ -1640,6 +1643,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CameraReprojection
             | Target::TurningRate
             | Target::LateStart
+            | Target::SmallTurns
             | Target::Lighting => {}
         }
     }

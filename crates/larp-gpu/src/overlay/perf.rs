@@ -933,6 +933,10 @@ mod sampler {
                 let apart = format!("{:.0} ms  {:.1}°", (ages.own - ages.on).max(0.0), ages.degrees);
                 rows.push(line(larp_core::i18n::text("perf.camera_apart"), apart, Tone::Value));
             }
+            // Small turns with the hand: the most a picture was turned on by lately, of what there was ([`crate::smallturns`]).
+            if let Some([by, of]) = crate::smallturns::lately() {
+                rows.push(line(larp_core::i18n::text("perf.small_turns"), format!("{by:.1}° / {of:.1}°"), Tone::Value));
+            }
             // What the game's frames begin later by ([`crate::latetick`]).
             if let Some(held) = crate::latetick::held() {
                 rows.push(line(larp_core::i18n::text("perf.late_start"), format!("{:.0} ms", held.as_secs_f64() * 1e3), Tone::Value));
