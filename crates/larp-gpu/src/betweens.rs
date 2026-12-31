@@ -239,6 +239,32 @@ impl Views {
         Some(Turned { turn, seen, ends: rows(&ends) })
     }
 
+    /// What [`gains`] goes by: the frames kept and the ways there from the title's own frame.
+    pub(crate) fn from_own(&self) -> Turned {
+        let far = self.around.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let [x, y, z] = self.around.map(|v| v as f32);
+        let seen: Vec<_> = self.seen.iter().take(crate::seen::SEEN).map(|(plate, m)| (plate.clone(), [0, 1, 2, 3].map(|c| [0, 1, 2, 3].map(|r| m[r][c] as f32)))).collect();
+        let turn = Turn {
+            to: [[0.0; 4]; 3],
+            around: [x, y, z, (0.35 * far).clamp(0.8, 2.5) as f32],
+            lens: [(1.0 / self.to_clip[0][0]) as f32, (1.0 / self.to_clip[1][1]) as f32, self.planes[0], self.planes[1]],
+            size: [crate::seen::SEEN as f32, 1.0],
+            depth_inverted: self.depth_inverted.into(),
+            seen: seen.len() as u32,
+        };
+        Turned { turn, seen, ends: [[0.0; 4]; 2] }
+    }
+
+    /// Where in a picture of `size` what was behind the player comes into view as the camera turns by `turn` radians: from and
+    /// to, pixels across.
+    pub(crate) fn beside(&self, turn: f64, size: [u32; 2]) -> [i32; 2] {
+        let (wide, [x, _, z]) = (f64::from(size[0]), self.around);
+        let scale = 0.5 * wide * self.to_clip[0][0];
+        let middle = 0.5 * wide + scale * x / (-z).max(0.5);
+        let half = scale * (0.8 / (-z).max(0.8) + turn.min(1.0).tan());
+        [middle - half, middle + half].map(|v| v.clamp(0.0, wide) as i32)
+    }
+
     /// The ways from the frames kept to picture `k` as it is made, for what is far away.
     pub(crate) fn to_made(&self, k: usize) -> Vec<M4> {
         let Some(end) = self.ends.get(k).copied().flatten() else { return Vec::new() };
@@ -396,6 +422,7 @@ Texture2D<float4> picture : register(t0);
 Texture2D<float4> depths : register(t1);
 Texture2D<float4> seen_color[8] : register(t2);
 Texture2D<float4> seen_depth[8] : register(t10);
+Texture2D<float4> gains : register(t18); // of each, how much brighter it would be now (`brighter`); its alpha 0: not known
 SamplerState linearClamp : register(s0);
 
 float4 corner(uint id : SV_VertexID) : SV_Position
@@ -491,14 +518,21 @@ float4 sharp_of(Texture2D<float4> picture, float2 size, float2 u)
     return max(sum / (w12.x * (w0.y + w12.y + w3.y) + w12.y * (w0.x + w3.x)), 0.0);
 }
 float4 sharp(float2 u) { return sharp_of(picture, size, u); }
+// The title sets its exposure anew as the camera turns, and a frame of a moment ago stood beside this one as a dark or a pale
+// block. About as the title has light fit the screen, by one place in both lights (sky, grass and leaves, all three colours):
+// this of one goes to that of the other by a factor, and a power for its contrast.
+float3 as_light(float3 c) { c = clamp(c, 0.004, 1.0); return c / (1.02 - c); }
+float3 brighter(float3 c, float2 by) { const float3 l = by.x * pow(as_light(c), by.y); return 1.02 * l / (1.0 + l); }
 // What was seen at `u` of the picture turned on, `rz` deep as what is beside it, in one of the frames kept: the nearest in which
-// nothing stood before it. `nearer`: none that is nearer than that part of the depth given.
+// nothing stood before it. `nearer`: none that is nearer than that part of the depth given; 0: at an edge,
+// where `rz` says nothing (it was the picture's rim's, now a branch's and now the sky's, and the trees there came out in torn
+// rows): as that frame has it, from far away on.
 bool seen_there(float2 u, float rz, float nearer, out float4 there)
 {
     there = float4(0.0, 0.0, 0.0, 0.0);
     bool found = false;
     [unroll] for (uint i = 0; i < 8; ++i)
-        [branch] if (!found && i < seen)
+        [branch] if (!found && i < seen && gains.Load(int3(i, 0, 0)).a > 0.0)
         {
             uint w, h;
             seen_depth[i].GetDimensions(w, h);
@@ -521,11 +555,14 @@ bool seen_there(float2 u, float rz, float nearer, out float4 there)
             const float3 off = (float3((q * 2.0 - 1.0) * float2(1.0, -1.0) * lens.xy * is, -is) - around.xyz) * float3(1.0, 0.6, 1.0);
             // (Much nearer than all about it is now: a car or a walker that stood there, and went on.)
             const bool there_now = min(meters(deep), 1e4) > nearer * min(meters(rz), 1e4);
-            [branch] if (in_it && there_now && is > 0.6 * should && length(off) > 1.6 * around.w)
+            [branch] if (in_it && (nearer == 0.0 || there_now && is > 0.6 * should) && length(off) > 1.6 * around.w)
             {
                 float2 wide;
                 seen_color[i].GetDimensions(wide.x, wide.y);
                 there = sharp_of(seen_color[i], wide, q);
+                // (The frame just made is in its own light.)
+                if (i != 0)
+                    there.rgb = brighter(there.rgb, gains.Load(int3(i, 0, 0)).xy);
                 found = true;
             }
         }
@@ -592,11 +629,11 @@ float4 turned(float4 pos : SV_Position) : SV_Target
         // Past the picture's edges: what was seen there.
         const float2 most = 1.0 - 0.5 / size;
         float4 there;
-        if ((any(from < 0.5 / size) || any(from > most)) && seen_there(u, depth_at(saturate(from)), 0.35, there))
+        if ((any(from < 0.5 / size) || any(from > most)) && seen_there(u, 0.0, 0.0, there))
         {
             // (Over a few pixels: what is close to the camera does not go quite the same way in both.)
             const float2 past = max(-from, from - 1.0) * size;
-            const float on = saturate(max(past.x, past.y) / 12.0);
+            const float on = saturate(max(past.x, past.y) / 6.0);
             [branch] if (on < 1.0)
                 there = lerp(sharp(saturate(from)), there, on);
             return there;
@@ -637,9 +674,55 @@ float4 filled(float4 pos : SV_Position) : SV_Target
     const float4 in_ = float4(pos.xy, size - pos.xy) - float4(ends[0].x + ends[0].y * pos.y, ends[1].x + ends[1].y * pos.x, ends[0].z + ends[0].w * pos.y, ends[1].z + ends[1].w * pos.x);
     const bool edge = any(in_ < 6.0);
     const float on = edge ? saturate(2.0 * none) : saturate(2.5 * none - 0.75);
-    if (on <= 0.0 || !edge && (seen_ & 512u) == 0u || !seen_there(u, deep, edge ? 0.35 : 0.6, there))
+    if (on <= 0.0 || !edge && (seen_ & 512u) == 0u || !seen_there(u, edge ? 0.0 : deep, edge ? 0.0 : 0.6, there))
         discard;
     return float4(there.rgb, on);
+}
+// How much brighter the frame kept that this pixel is of (0: the title's own of now) would be in the light of now: by what both
+// show, on a grid.
+float4 gain(float4 pos : SV_Position) : SV_Target
+{
+    const uint i = uint(pos.x);
+    if (i == 0u)
+        return 1.0;
+    // (The sums of the two, and of their squares.)
+    float4 sums = 0.0;
+    float n = 0.0;
+    float2 half_;
+    seen_color[1].GetDimensions(half_.x, half_.y);
+    uint w, h;
+    seen_depth[0].GetDimensions(w, h);
+    [unroll] for (uint k = 1; k < 8; ++k)
+        [branch] if (k == i && i < seen)
+            [loop] for (int j = 0; j < 40 * 22; ++j)
+            {
+                // (Where a sample is of just what one of the smaller colours kept is of.)
+                const float2 u = (floor((float2(j % 40, j / 40) + 0.5) / float2(40.0, 22.0) * half_) + 0.5) / half_;
+                const float rz = seen_depth[0].Load(int3(u * float2(w, h), 0)).x, at = min(meters(rz), 1e4);
+                const float4 p = float4(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0, inverted != 0u ? rz : 1.0 - rz, 1.0);
+                const float4 c = float4(dot(p, to_seen[k][0]), dot(p, to_seen[k][1]), dot(p, to_seen[k][2]), dot(p, to_seen[k][3]));
+                const float2 q = float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+                const float3 off = (float3(p.xy * lens.xy * at, -at) - around.xyz) * float3(1.0, 0.6, 1.0);
+                if (c.w < 1e-4 || any(q < 0.01) || any(q > 0.99) || length(off) < 1.6 * around.w)
+                    continue;
+                const float z = c.z / c.w, is = min(meters(seen_depth[k].Load(int3(q * float2(w, h), 0)).x), 1e4), should = min(meters(inverted != 0u ? z : 1.0 - z), 1e4);
+                if (abs(is - should) > 0.15 * should + 0.2)
+                    continue;
+                const float3 a = picture.SampleLevel(linearClamp, u, 0.0).rgb, b = seen_color[k].SampleLevel(linearClamp, q, 0.0).rgb;
+                // (What is white in either says nothing.)
+                if (max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))) > 0.93)
+                    continue;
+                const float now = log(dot(as_light(a), 1.0 / 3.0)), then_ = log(dot(as_light(b), 1.0 / 3.0));
+                sums += float4(now, then_, now * now, then_ * then_);
+                n += 1.0;
+            }
+    if (n < 24.0)
+        return 0.0;
+    sums /= n;
+    // (By how far each spreads: a line laid through them would come out too flat, as no two are of quite the same place.)
+    const float2 spread = sqrt(max(sums.zw - sums.xy * sums.xy, 0.0) + 0.02);
+    const float power = clamp(spread.x / spread.y, 0.7, 1.4);
+    return float4(exp(clamp(sums.x - power * sums.y, -2.0, 2.0)), power, 0.0, 1.0);
 }
 // To keep a frame (`crate::seen`): its colours, half as large, and its depth, the nearest about each place.
 float4 keep_color(float4 pos : SV_Position) : SV_Target
@@ -664,8 +747,8 @@ float keep_depth(float4 pos : SV_Position) : SV_Target
 "#;
 
 const VIEWS: u32 = 64;
-/// The descriptors of each: the picture, its depth, and the colours and depths of the frames kept.
-const EACH: u32 = 2 + 2 * crate::seen::SEEN as u32;
+/// The descriptors of each: the picture, its depth, the colours and depths of the frames kept, and their gains.
+const EACH: u32 = 3 + 2 * crate::seen::SEEN as u32;
 /// The bytes of the ways to those and of the ends, a constant buffer's.
 const WAYS: usize = (64 * crate::seen::SEEN + 32).next_multiple_of(256);
 const _: () = assert!(WAYS % 256 == 0);
@@ -676,6 +759,8 @@ enum Draws {
     Turned,
     /// What none of its frames showed of a picture MVFG made.
     Filled,
+    /// How much brighter the frames kept would be now.
+    Gains,
     /// A frame's colours, and its depth, to be kept.
     Color,
     Depth,
@@ -819,6 +904,7 @@ impl Pass {
         let ps = match draws {
             Draws::Turned => s!("turned"),
             Draws::Filled => s!("filled"),
+            Draws::Gains => s!("gain"),
             Draws::Color => s!("keep_color"),
             Draws::Depth => s!("keep_depth"),
         };
@@ -882,7 +968,39 @@ pub(crate) fn record(
     depths: &ID3D12Resource,
     turned: &Turned,
 ) -> bool {
-    draw(host, list, Draws::Turned, back, (Some(picture.0), picture.1), (depths, DXGI_FORMAT_R16_FLOAT), turned)
+    draw(host, list, Draws::Turned, back, (Some(picture.0), picture.1), (depths, DXGI_FORMAT_R16_FLOAT), turned, &[])
+}
+
+/// The format of [`crate::seen::Plate::gains`].
+pub(crate) const GAINS: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+/// Records into `list` how much brighter each frame kept would be in the light of the title's own `picture` of now, into that
+/// one's `gains`, a render target now ([`Views::from_own`]).
+pub(crate) fn gains(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, gains: &ID3D12Resource, picture: (&ID3D12Resource, DXGI_FORMAT), depths: &ID3D12Resource, from_own: &Turned) -> bool {
+    draw(host, list, Draws::Gains, (gains, GAINS), (Some(picture.0), picture.1), (depths, DXGI_FORMAT_R16_FLOAT), from_own, &[])
+}
+
+/// Where a picture of `size` whose two frames end so far in from its edges is to be filled, and `beside` the player, if there.
+pub(crate) fn where_to_fill(ends: &[[f64; 2]; 4], beside: Option<[i32; 2]>, size: [u32; 2]) -> Vec<RECT> {
+    let [w, h] = size.map(|s| s as i32);
+    let far = |i: usize, long: i32| {
+        let far = ends[i][0].max(ends[i][0] + ends[i][1] * f64::from(long));
+        if far < 1.0 { 0 } else { (far as i32 + 8).min(size[usize::from(i >= 2)] as i32) }
+    };
+    let [left, right, top, bottom] = [far(0, h), far(1, h), far(2, w), far(3, w)];
+    // (None twice: it is laid over by its share.)
+    let (from, to) = (left, (w - right).max(left));
+    let mut all = vec![
+        RECT { left: 0, top: 0, right: left, bottom: h },
+        RECT { left: to, top: 0, right: w, bottom: h },
+        RECT { left: from, top: 0, right: to, bottom: top },
+        RECT { left: from, top: (h - bottom).max(top), right: to, bottom: h },
+    ];
+    if let Some([a, b]) = beside {
+        all.push(RECT { left: a.max(from), top, right: b.min(to), bottom: (h - bottom).max(top) });
+    }
+    all.retain(|r| r.left < r.right && r.top < r.bottom);
+    all
 }
 
 /// Whether [`fill`] can draw into a picture of `format`, and [`keep`] keep one; the first call makes what does.
@@ -891,17 +1009,17 @@ pub(crate) fn fills(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 }
 pub(crate) fn keeps(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     pass(device).is_some_and(|pass| {
-        pass.pipeline(device, Draws::Color, format).is_some() && pass.pipeline(device, Draws::Depth, DXGI_FORMAT_R16_FLOAT).is_some()
+        pass.pipeline(device, Draws::Color, format).is_some() && pass.pipeline(device, Draws::Gains, GAINS).is_some() && pass.pipeline(device, Draws::Depth, DXGI_FORMAT_R16_FLOAT).is_some()
     })
 }
 
 /// Records into `list` the draw of what the frames kept have over what is missing in a picture MVFG `made`, a render target of
 /// `format` now; `depths`, its own, readable by pixel shaders. `ends`: how far in from its edges its two frames have it
 /// ([`crate::mvfg::uncovered`]).
-pub(crate) fn fill(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, made: (&ID3D12Resource, DXGI_FORMAT), depths: &ID3D12Resource, mut turned: Turned, ends: &[[f64; 2]; 4], sharp: bool) -> bool {
+pub(crate) fn fill(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, made: (&ID3D12Resource, DXGI_FORMAT), depths: &ID3D12Resource, mut turned: Turned, ends: &[[f64; 2]; 4], sharp: bool, places: &[RECT]) -> bool {
     turned.turn.seen |= if sharp { SHARP } else { 0 };
     turned.ends = rows(ends);
-    draw(host, list, Draws::Filled, made, (None, made.1), (depths, DXGI_FORMAT_R16_FLOAT), &turned)
+    draw(host, list, Draws::Filled, made, (None, made.1), (depths, DXGI_FORMAT_R16_FLOAT), &turned, places)
 }
 
 /// The size of what is kept of a frame of `size`: its colours, and its depth.
@@ -928,8 +1046,8 @@ pub(crate) fn keep(
         ends: [[0.0; 4]; 2],
     };
     let [color, deep] = kept_sizes(size);
-    (!colors || draw(host, list, Draws::Color, (&plate.color, picture.1), picture, depth, &of(color)))
-        && draw(host, list, Draws::Depth, (&plate.depth, DXGI_FORMAT_R16_FLOAT), picture, depth, &of(deep))
+    (!colors || draw(host, list, Draws::Color, (&plate.color, picture.1), picture, depth, &of(color), &[]))
+        && draw(host, list, Draws::Depth, (&plate.depth, DXGI_FORMAT_R16_FLOAT), picture, depth, &of(deep), &[])
 }
 
 fn draw(
@@ -940,6 +1058,8 @@ fn draw(
     picture: (Option<&ID3D12Resource>, DXGI_FORMAT),
     depths: (&ID3D12Resource, DXGI_FORMAT),
     Turned { turn, seen, ends }: &Turned,
+    // Only in these places; none: everywhere.
+    places: &[RECT],
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, draws, format) else { return false };
@@ -951,6 +1071,8 @@ fn draw(
     let mut read = vec![picture, (Some(depths.0), depths.1)];
     read.extend((0..crate::seen::SEEN).map(|i| (kept(i, true), picture.1)));
     read.extend((0..crate::seen::SEEN).map(|i| (kept(i, false), DXGI_FORMAT_R16_FLOAT)));
+    // (Not as they are drawn.)
+    read.push((seen.first().filter(|_| draws != Draws::Gains).map(|(plate, _)| &plate.gains), GAINS));
     // SAFETY: an open list; the slots of our heap and buffer for this draw; live resources and objects (the pass's own live as
     // long as the process). No more ways than there is room for are written.
     unsafe {
@@ -979,9 +1101,12 @@ fn draw(
         list.SetGraphicsRootConstantBufferView(2, pass.ways_gpu + u64::from(at) * WAYS as u64);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width, Height: height, MinDepth: 0.0, MaxDepth: 1.0 }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
+        let whole = [RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }];
+        for place in if places.is_empty() { &whole } else { places } {
+            list.RSSetScissorRects(std::slice::from_ref(place));
+            list.DrawInstanced(3, 1, 0, 0);
+        }
     }
     true
 }

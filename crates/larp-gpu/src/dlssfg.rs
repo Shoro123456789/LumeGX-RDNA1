@@ -1343,6 +1343,7 @@ fn plate(size: [u32; 2], format: DXGI_FORMAT) -> Option<crate::seen::Plate> {
     Some(crate::seen::Plate {
         color: of(color, crate::mvfg::read_format(format))?,
         depth: of(depth, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT)?,
+        gains: of([crate::seen::SEEN as u32, 1], betweens::GAINS)?,
         of: None,
     })
 }
@@ -1354,8 +1355,8 @@ struct Fills<'a> {
     views: &'a betweens::Views,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    /// The camera turned so far that what was behind the player is a wide strip.
-    sharp: bool,
+    /// The camera turned so far that what was behind the player is a wide strip: where that is, across.
+    sharp: Option<[i32; 2]>,
     clock: std::cell::RefCell<&'a mut Option<Clock>>,
     stamps: std::cell::RefCell<Vec<Option<u32>>>,
 }
@@ -1369,13 +1370,17 @@ impl crate::mvfg::Fill for Fills<'_> {
         let (Some(made), Some(depths), Some(as_made)) = (self.pictures.generated.get(k), self.pictures.depths.get(k), self.views.turn(k, [0.0; 2], self.size)) else {
             return;
         };
+        let places = betweens::where_to_fill(ends, self.sharp, self.size);
+        if places.is_empty() {
+            return;
+        }
         let (uav, target, pixel) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         let mut clock = self.clock.borrow_mut();
         let stamp = clock.as_mut().and_then(|clock| clock.start(list));
         // SAFETY: an open list; pictures of ours in the states they are generated in.
         unsafe {
             list.ResourceBarrier(&[transition(made, uav, target), transition(depths, uav, pixel)]);
-            betweens::fill(self.host, list, (made, self.format), depths, as_made, ends, self.sharp);
+            betweens::fill(self.host, list, (made, self.format), depths, as_made, ends, self.sharp.is_some(), &places);
             list.ResourceBarrier(&[transition(made, target, uav), transition(depths, pixel, uav)]);
         }
         if let Some(clock) = &**clock {
@@ -3338,8 +3343,7 @@ pub(crate) fn present(
     let mut unseen = Vec::new();
     let keeps = (generator == Generator::Mvfg && pictures.deep && !over.is_empty() && betweens::keeps(&host.device, crate::mvfg::read_format(format)))
         .then(|| p.seen.take(&view.eye(), Instant::now(), (size[0], size[1], format.0), &mut unseen, || plate(size, format)))
-        .flatten()
-        .filter(|(_, for_good)| *for_good || crate::seen::fills());
+        .flatten();
     if !unseen.is_empty() {
         p.makes.retire(Box::new(unseen));
     }
@@ -3378,8 +3382,7 @@ pub(crate) fn present(
             // (Nor are there any between those of a turn that goes in leaps.)
             if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.5 * wide {
                 // (This frame itself first, its colours as they are: along a turn it reaches farther than the pictures before it.)
-                let own = keeps.as_ref().filter(|_| crate::seen::fills());
-                let own = own.map(|(plate, _)| (Arc::new(crate::seen::Plate { color: pictures.kept.clone(), depth: plate.depth.clone(), of: Some(plate.clone()) }), view.eye().to(&view.eye())));
+                let own = keeps.as_ref().map(|(plate, _)| (Arc::new(crate::seen::Plate { color: pictures.kept.clone(), depth: plate.depth.clone(), gains: plate.gains.clone(), of: Some(plate.clone()) }), view.eye().to(&view.eye())));
                 uncovers = turn > 0.01 || leads.iter().any(|(_, lead)| lead[0].hypot(lead[1]) > 0.01);
                 views = Some(Arc::new(betweens::Views {
                     looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
@@ -3390,7 +3393,8 @@ pub(crate) fn present(
                     planes: inputs.planes,
                     depth_inverted: inputs.depth_inverted,
                     ends: leads.iter().map(|&(t, lead)| view.end_of(&earlier, t, lead, p.late.around.place())).collect(),
-                    seen: own.into_iter().chain(p.seen.from(&view.eye())).collect(),
+                    // (The others go by it: how bright they were to it.)
+                    seen: own.map_or_else(Vec::new, |own| std::iter::once(own).chain(p.seen.from(&view.eye())).collect()),
                 }));
             }
             turns.extend(leads.iter().map(|&(t, lead)| view.led(&earlier, t, lead, p.late.around.place())));
@@ -3491,6 +3495,11 @@ pub(crate) fn present(
                 let depth = (deep, crate::mvfg::read_format(DXGI_FORMAT(describe(deep).1.2)));
                 kept = betweens::keep(host, list, plate, (&pictures.kept, crate::mvfg::read_format(format)), depth, size, inputs.depth_inverted, *for_good);
                 list.ResourceBarrier(&[transition(deep, pixel, INPUT_REST), transition(&plate.color, target, pixel), transition(&plate.depth, target, pixel)]);
+                if let Some(views) = views.as_ref().filter(|views| kept && !views.seen.is_empty()) {
+                    list.ResourceBarrier(&[transition(&plate.gains, pixel, target)]);
+                    betweens::gains(host, list, &plate.gains, (&pictures.kept, crate::mvfg::read_format(format)), &plate.depth, &views.from_own());
+                    list.ResourceBarrier(&[transition(&plate.gains, target, pixel)]);
+                }
                 if let Some(clock) = &clock {
                     clock.end(list, fill_stamp);
                 }
@@ -3624,7 +3633,7 @@ pub(crate) fn present(
                         let fills = views.as_ref().filter(|v| {
                             kept && uncovers && crate::seen::fills() && v.seen.len() > 1 && betweens::fills(&host.device, format)
                         });
-                        let fills = fills.map(|views| Fills { host, pictures: &pictures, views, size, format, sharp: view.turned_from(&earlier) > 0.07, clock: (&mut clock).into(), stamps: Default::default() });
+                        let fills = fills.map(|views| Fills { host, pictures: &pictures, views, size, format, sharp: Some(view.turned_from(&earlier)).filter(|&turn| turn > 0.07).map(|turn| views.beside(turn, size)), clock: (&mut clock).into(), stamps: Default::default() });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
