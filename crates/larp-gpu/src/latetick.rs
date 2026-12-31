@@ -15,6 +15,7 @@
 //!
 //! [`Hold`] is pure: no clock is read and nothing sleeps in it.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -152,6 +153,8 @@ pub(crate) fn sent(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, be
 const GONE: f64 = 250_000.0;
 /// Frames looked at before the first hold.
 const LEARN: u32 = 12;
+/// The reserve goes by so many frames, the last ones.
+const LAST: usize = 24;
 
 /// When the game's ticks begin. All in microseconds.
 #[derive(Default)]
@@ -161,9 +164,10 @@ struct Hold {
     frame: f64,
     /// How long the card takes for a frame.
     each: f64,
-    /// What a frame could have begun later by (less than nothing: it began too late), in the mean, and how far they lie off it.
+    /// What a frame could have begun later by (less than nothing: it began too late), in the mean, and how far off it the last
+    /// ones lay.
     spare: f64,
-    off: f64,
+    off: VecDeque<f64>,
     seen: u32,
     /// The next tick's step goes on by this much more.
     by: f64,
@@ -183,19 +187,28 @@ impl Hold {
         }
         // (Held for the title's cap, the card may well stand: then what was slept says it.)
         let idle = if slept > 500.0 { 0.0 } else { idle.min(long) };
-        let spare = (line.min(long) + slept.min(long)) - idle;
+        let spare = (line.min(2.0 * long) + slept.min(long)) - idle;
         let own = long - idle;
         if self.seen == 0 {
-            (self.each, self.spare, self.off) = (own, spare, 0.0);
+            (self.each, self.spare) = (own, spare);
         }
         self.seen = self.seen.saturating_add(1);
-        self.each += (own - self.each) * 0.2;
+        // (A lone frame that took twice as long says little of the next.)
+        let (own, share) = if self.seen > 4 { (own.clamp(0.6 * self.each, 1.5 * self.each), 0.2) } else { (own, 0.3) };
+        self.each += (own - self.each) * share;
         self.spare += (spare - self.spare) * 0.3;
-        self.off += ((spare - self.spare).abs() - self.off) * 0.1;
-        // What stays in line evens out frames that take longer than others.
-        let reserve = (0.08 * self.each + 1.5 * self.off).clamp(3_000.0, 0.4 * self.each.max(7_500.0));
+        if self.off.len() == LAST {
+            self.off.pop_front();
+        }
+        self.off.push_back(spare - self.spare);
+        // What stays in line evens out frames that take longer than others: as much as the last ones needed, but for the one that
+        // needed most. (By how far they lay off in the mean a frame that was quicker counted as much as one that was slower.)
+        let mut off: Vec<f64> = self.off.iter().copied().collect();
+        off.sort_by(f64::total_cmp);
+        let low = -off[(off.len() - 1) / 20];
+        let reserve = (0.06 * self.each + low).max(4_000.0).min(0.4 * self.each.max(7_500.0));
         let over = self.spare - reserve;
-        self.by = if over > 0.0 { (0.08 * over).min(0.04 * self.each) } else { (0.3 * over).max(-0.25 * self.each) };
+        self.by = if over > 0.0 { (0.15 * over).min(0.08 * self.each) } else { (0.3 * over).max(-0.35 * self.each) };
         for (sum, of) in self.sums.iter_mut().zip([1.0, 0.0, line, idle, long]) {
             *sum += of;
         }
@@ -205,7 +218,7 @@ impl Hold {
     fn tick(&mut self, now: f64) -> f64 {
         let due = self.tick + self.each + self.by;
         let known = self.seen >= LEARN && now - self.tick < GONE;
-        let held = if known { (due - now).clamp(0.0, 0.8 * self.each) } else { 0.0 };
+        let held = if known { (due - now).clamp(0.0, 1.3 * self.each) } else { 0.0 };
         self.tick = now + held;
         self.sums[1] += held;
         held

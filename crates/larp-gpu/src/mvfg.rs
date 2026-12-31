@@ -360,6 +360,8 @@ pub(crate) struct Frame<'a> {
     /// For each of `outputs`, from the clip space of the camera at its moment to that of the one it is to be seen from
     /// ([`crate::latecam`]); none: from the camera at its moment.
     pub turns: &'a [[[f64; 4]; 4]],
+    /// What fills them where neither frame shows what is there, if something does: only with `depths`.
+    pub fill: Option<&'a dyn Fill>,
     /// For each of `outputs` a texture that is left with how deep it is ([`crate::betweens`]), in the state of unordered
     /// access; or none.
     pub depths: &'a [ID3D12Resource],
@@ -617,6 +619,15 @@ impl Shared {
     }
 }
 
+/// What has more of the world than the two frames a picture is made of ([`Frame::fill`]).
+pub(crate) trait Fill {
+    /// The ways from its frames' clip spaces to that of picture `k`.
+    fn ways(&self, k: usize) -> Vec<M4>;
+    /// Records what fills picture `k`, which is, as its depth, open for unordered access before and after.
+    /// `ends`: how far in from its edges the two frames have it ([`uncovered`]).
+    fn record(&self, list: &ID3D12GraphicsCommandList, k: usize, ends: &[[f64; 2]; 4]);
+}
+
 /// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
 /// scale; `valid` once a generation has copied them.
 struct History {
@@ -717,7 +728,7 @@ pub(crate) fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 }
 
 /// A format the generated pictures can be written through (no sRGB storage).
-fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match read_format(format) {
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1042,7 +1053,7 @@ impl Context {
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() } },
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: self.render[0].max(1) * self.render[1].max(1), ..Default::default() } },
             };
             // SAFETY: a live buffer and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
@@ -1109,7 +1120,10 @@ impl Context {
                 (from_a, f.camera.zip(from_a).map(|(c, m)| mul(&c[0].map(|r| r.map(f64::from)), &m)))
             };
             let ends_of = |k: usize| match seen(k) {
-                (Some(a), Some(b)) => uncovered([&a, &b], f.size, f.depth_inverted),
+                (Some(a), Some(b)) => {
+                    let kept = f.fill.filter(|_| k < deeps.len()).map_or_else(Vec::new, |fill| fill.ways(k));
+                    uncovered(&[vec![a, b], kept].concat(), f.size, f.depth_inverted)
+                }
                 _ => [[0.0; 2]; 4],
             };
             // (Within a frame of the title's more and more is uncovered, and with the next one little again: spread by that, the
@@ -1163,6 +1177,15 @@ impl Context {
                     if flick {
                         dispatch(PLAYER, table, &c, f.size);
                     }
+                    if let Some(fill) = f.fill.filter(|_| k < deeps.len()) {
+                        let ends = match (from_a, from_b) {
+                            (Some(a), Some(b)) => uncovered(&[a, b], f.size, f.depth_inverted),
+                            _ => [[0.0; 2]; 4],
+                        };
+                        fill.record(list, k, &ends);
+                        list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+                        list.SetComputeRootSignature(&shared.root);
+                    }
                     if let (Some(of), Some(&table)) = (&spread, spreads.get(k))
                         && let Some(ends) = spread_by(&first_ends, &last_ends, &ends_of(k), f64::from(time(k) / time(count - 1).max(1e-3)), f.size)
                     {
@@ -1207,10 +1230,10 @@ impl Context {
     }
 }
 
-/// How far in from its edges a picture of `size` seen from another camera has what two frames show, by the matrices from
+/// How far in from its edges a picture of `size` seen from another camera has what some frames show, by the matrices from
 /// their clip space to its, for what is far away: at the left, the right, the top and the bottom each a line along that
 /// edge (its start and its slope, in pixels); 0 where they show it all.
-fn uncovered(from: [&M4; 2], size: [u32; 2], depth_inverted: bool) -> [[f64; 2]; 4] {
+pub(crate) fn uncovered(from: &[M4], size: [u32; 2], depth_inverted: bool) -> [[f64; 2]; 4] {
     let far = if depth_inverted { 0.0 } else { 1.0 };
     let size = size.map(f64::from);
     // Where a corner of a frame lies in the picture, pixels.
@@ -1221,8 +1244,8 @@ fn uncovered(from: [&M4; 2], size: [u32; 2], depth_inverted: bool) -> [[f64; 2];
     // For each edge, by the frame that shows more of it: how far in it ends along the picture.
     let ends = |axis: usize, high: bool| {
         let along = 1 - axis;
-        let side = if high { 1.0 } else { -1.0 };
-        let of = |m: &M4| {
+        let of = |m: &M4, high: bool| {
+            let side = if high { 1.0 } else { -1.0 };
             let [p, q] = if axis == 0 { [at(m, side, 1.0)?, at(m, side, -1.0)?] } else { [at(m, -1.0, -side)?, at(m, 1.0, -side)?] };
             let run = q[along] - p[along];
             if run.abs() < 0.25 * size[along] {
@@ -1234,7 +1257,9 @@ fn uncovered(from: [&M4; 2], size: [u32; 2], depth_inverted: bool) -> [[f64; 2];
         };
         let middle = |line: &[f64; 2]| line[0] + line[1] * 0.5 * size[along];
         // (A frame turned that far off shows nothing there.)
-        let least = from.iter().filter_map(|m| of(m)).min_by(|a, b| middle(a).total_cmp(&middle(b)));
+        // (Nor does one that ends before the picture's other side say anything of this one.)
+        let least = from.iter().filter(|m| of(m, !high).is_none_or(|line| middle(&line) < 0.9 * size[axis])).filter_map(|m| of(m, high))
+            .min_by(|a, b| middle(a).total_cmp(&middle(b)));
         least.filter(|line| line[0].max(line[0] + line[1] * size[along]) > 0.0).unwrap_or([0.0; 2])
     };
     [ends(0, false), ends(0, true), ends(1, false), ends(1, true)]
@@ -1314,13 +1339,13 @@ mod scatter {
         };
         let middle = |line: [f64; 2]| line[0] + line[1] * 720.0;
         for (angle, side) in [(0.1f64, 0), (0.1, 1)] {
-            let angle = if middle(uncovered([&turned(angle), &turned(angle)], size, true)[side]) > 0.0 { angle } else { -angle };
-            let got = uncovered([&turned(3.0 * angle), &turned(angle)], size, true);
+            let angle = if middle(uncovered(&[turned(angle), turned(angle)], size, true)[side]) > 0.0 { angle } else { -angle };
+            let got = uncovered(&[turned(3.0 * angle), turned(angle)], size, true);
             let want = (half - (half.atan() - 0.1).tan()) / half * 1280.0;
             assert!((middle(got[side]) - want).abs() < 1.0 && middle(got[1 - side]) == 0.0, "{got:?} {want}");
         }
-        assert_eq!(uncovered([&turned(0.0), &turned(0.0)], size, true), [[0.0; 2]; 4]);
-        let ends = |a: f64| uncovered([&turned(a - 0.08), &turned(a)], size, true);
+        assert_eq!(uncovered(&[turned(0.0), turned(0.0)], size, true), [[0.0; 2]; 4]);
+        let ends = |a: f64| uncovered(&[turned(a - 0.08), turned(a)], size, true);
         let (last, by) = (ends(0.12), |t: f64| spread_by(&ends(0.12), &ends(0.12), &ends(0.12 - 0.08 * (1.0 - t)), t, size).unwrap());
         assert_eq!((by(0.3), by(0.7)), (by(1.0), by(1.0)));
         // A slow turn that uncovers now more, now less: spread by the same all along, by enough, and after it by nothing.
@@ -1905,6 +1930,7 @@ mod card {
                         depths: &[],
                         around: 0.0,
                         narrow: false,
+                        fill: None,
                         reset: false,
                     };
                     context.generate(list, &frame, &mut retired).unwrap();
@@ -2095,6 +2121,7 @@ mod card {
                                     depths: &[],
                         around: 0.0,
                         narrow: false,
+                                    fill: None,
                                     reset: false,
                                 };
                                 context.generate(list, &frame, &mut retired).unwrap();

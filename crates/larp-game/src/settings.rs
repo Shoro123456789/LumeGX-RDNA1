@@ -98,6 +98,8 @@ pub enum Target {
     LateStart,
     /// Small turns of the mouse are shown as they are made (`larp_gpu::smallturns`): 0 off, 1 on.
     SmallTurns,
+    /// What a turn uncovers comes from earlier frames (`larp_gpu::seen`): 0 off, 1 on.
+    EdgeFill,
     /// Our light without ray queries (`larp_gpu::lighting`): 0 the traced one with the lighting set, 1 the simple one.
     Lighting,
 }
@@ -114,7 +116,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
-            Target::Reflex => Some("on"),
+            Target::Reflex | Target::EdgeFill => Some("on"),
             Target::AntiLag2 | Target::RealFrameCap | Target::CameraReprojection | Target::TurningRate | Target::LateStart | Target::SmallTurns => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
@@ -163,6 +165,7 @@ impl Target {
             | Target::TurningRate
             | Target::LateStart
             | Target::SmallTurns
+            | Target::EdgeFill
             | Target::Lighting => false,
         }
     }
@@ -896,6 +899,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_SMALL_TURNS"),
+    },
+    Setting {
+        key: "edge_fill",
+        page: Page::Untested,
+        label: "Fill edges from earlier frames (experimental)",
+        about: "What comes into view at the picture's edges and beside the player as camera reprojection turns a picture is taken from frames shown a moment ago, where they have it, and the picture is not stretched there. Small turns while aiming then go with your hand further. Needs camera reprojection, and the turning rate or small turns.",
+        target: Target::EdgeFill,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_EDGE_FILL"),
     },
     Setting {
         key: "late_start",

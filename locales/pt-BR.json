@@ -363,6 +363,8 @@
     "setting.bvh_quality.label": "Qualidade de estruturas RT",
     "setting.camera_reprojection.about": "Gira cada imagem da geração de quadros com o movimento mais recente do mouse, para que olhar ao redor pareça mais rápido. Só mouse, não o controle. Precisa do MVFG em Auto ou um passo como 1.5x. Mais alto parece mais rápido em giros rápidos, mas estica mais as bordas.",
     "setting.camera_reprojection.label": "Reprojeção de câmera (MVFG)",
+    "setting.edge_fill.about": "Usa quadros vistos há um instante para o que aparece nas bordas da tela e ao seu lado, em vez de esticar a imagem. Giros pequenos ao mirar então seguem mais a sua mão. Precisa da reprojeção de câmera, e da taxa de giro ou de “Seguir a mão ao mirar”.",
+    "setting.edge_fill.label": "Preencher as bordas com quadros anteriores (experimental)",
     "setting.turning_rate.about": "Quantas imagens por segundo você vê ao girar a câmera, em porcentagem da taxa de atualização da tela. Entre as da geração de quadros, a última é mostrada de novo, girada com o mouse. Só o giro fica mais suave, não o que se move por conta própria. Precisa de “Reprojeção de câmera (MVFG)” e “Fila separada para a geração”. Mais alto ocupa mais a placa de vídeo.",
     "setting.turning_rate.label": "Taxa de giro (experimental)",
     "setting.late_start.about": "Começa cada quadro do jogo o mais tarde que a placa de vídeo aceita, então mouse, teclas e controle respondem antes. Acompanha sozinho a sua taxa de quadros. Ajuda quando a placa de vídeo é o limite. Não faz nada com “Limite de quadros reais”.",

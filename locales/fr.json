@@ -363,6 +363,8 @@
     "setting.bvh_quality.label": "Structure ray tracing",
     "setting.camera_reprojection.about": "Tourne chaque image de la génération d'images selon votre dernier mouvement de souris, pour une visée plus réactive. Souris seulement, pas la manette. Nécessite MVFG en Auto ou un palier comme 1.5x. Plus haut : plus réactif en rotation rapide, mais les bords s'étirent davantage.",
     "setting.camera_reprojection.label": "Reprojection de caméra (MVFG)",
+    "setting.edge_fill.about": "Reprend ce qui apparaît aux bords de l’écran et à côté de vous dans les images vues juste avant, au lieu d’étirer l’image. Les petits mouvements en visée suivent alors votre main plus loin. Nécessite la reprojection de caméra, et la fréquence de rotation ou « Suivre la main en visant ».",
+    "setting.edge_fill.label": "Remplir les bords avec les images précédentes (expérimental)",
     "setting.turning_rate.about": "Nombre d’images par seconde affichées quand vous tournez la caméra, en pourcentage de la fréquence de votre écran. Entre celles de la génération d’images, la dernière est affichée de nouveau, tournée avec la souris. Seule la rotation est plus fluide, pas ce qui bouge de lui-même. Nécessite « Reprojection de caméra (MVFG) » et « File séparée pour la génération ». Plus haut sollicite davantage la carte graphique.",
     "setting.turning_rate.label": "Fréquence de rotation (expérimental)",
     "setting.late_start.about": "Commence chaque image du jeu aussi tard que la carte graphique le permet : souris, touches et manette réagissent plus tôt. S’adapte seul à votre fréquence d’images. Utile quand la carte graphique limite. Sans effet avec « Limite d'images réelles ».",

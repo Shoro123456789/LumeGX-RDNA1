@@ -363,6 +363,8 @@
     "setting.bvh_quality.label": "Ray-tracing structure quality",
     "setting.camera_reprojection.about": "Turns each picture frame generation shows with your newest mouse movement, so looking around feels quicker. Mouse only, not the pad. Needs MVFG at Auto or a step such as 1.5x. Higher feels quicker in fast turns but stretches the picture’s edges more.",
     "setting.camera_reprojection.label": "Camera reprojection (MVFG)",
+    "setting.edge_fill.about": "Takes what comes into view at the screen’s edges and beside you from frames you saw a moment ago, instead of stretching the picture. Small turns while aiming can then follow your hand further. Needs “Camera reprojection (MVFG)”, and “Turning rate” or “Match small turns while aiming”.",
+    "setting.edge_fill.label": "Fill edges from earlier frames (experimental)",
     "setting.turning_rate.about": "How many pictures a second you see while turning the camera, in percent of your screen’s refresh rate. The last picture is shown again between those of frame generation, turned with your mouse. Only the turn gets smoother, not things that move by themselves. Needs “Camera reprojection (MVFG)” and “Separate queue for frame generation”. Higher takes more of the graphics card’s time.",
     "setting.turning_rate.label": "Turning rate (experimental)",
     "setting.late_start.about": "Starts each of the game’s frames as late as the graphics card can take it, so your mouse, keys and pad show up sooner. Follows your frame rate by itself, no cap to set. Helps where the graphics card is the limit. Does nothing with a “Real frame cap”.",

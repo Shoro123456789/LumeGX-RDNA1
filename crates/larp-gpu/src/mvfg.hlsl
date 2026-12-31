@@ -1154,7 +1154,8 @@ float4 crisp(float2 q, float2 wide)
         outImg[id.xy] = crisp(q, float2(max(left.y, right.y), max(top.y, bottom.y)));
 }
 #elif PASS == 15 // ---------------- how deep a made picture is, for crate::betweens (outImg: a third of its size) ----------------
-// The nearest about each place: a thin rim goes with what is before it.
+// The nearest about each place: a thin rim goes with what is before it. Less than nothing where neither frame showed anything
+// about it, and what is there was made up (`keys` 0: `lvl` has it from what is around).
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     uint w, h;
@@ -1163,6 +1164,7 @@ float4 crisp(float2 q, float2 wide)
         return;
     const int2 o = int2((float2(id.xy) + 0.5) / float2(w, h) * float2(rsz));
     float near_ = 0.0;
+    bool none = true;
     const bool as_b = (flags & F_CAMERA) != 0u && camera_mode == 2u; // (as PASS 6 shows it)
     if ((flags & F_SHOW_B) == 0u)
         for (int i = 0; i < 9; ++i)
@@ -1171,8 +1173,11 @@ float4 crisp(float2 q, float2 wide)
             const float4 v = as_b ? float4(0.0, 0.0, max(rzB(q), 0.0), 1.0) : lvl[0][q];
             if (v.w != 0.0)
                 near_ = max(near_, v.z);
+            none = none && !as_b && keys[uint(q.y) * rsz.x + uint(q.x)] == 0u;
         }
-    outImg[id.xy] = float4(near_, 0.0, 0.0, 0.0);
+    else
+        none = false;
+    outImg[id.xy] = float4(none ? -max(near_, 1e-6) : near_, 0.0, 0.0, 0.0);
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -2123,7 +2128,8 @@ bool made(int2 p)
     const float few = (flags & F_NOCORE) == 0u ? 16.0 : 48.0;
     const float inwardA = min(min(qA.x, lim.x - qA.x), min(qA.y - loA.y, hiA.y - qA.y)), inwardB = min(min(qB.x, lim.x - qB.x), min(qB.y - loB.y, hiB.y - qB.y));
     const float fA = saturate(inwardA / few), fB = saturate(inwardB / few);
-    const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
+    // (Turned on, the picture at B's own time has places only A shows too, behind where the player stands in B.)
+    const float shA = visA ? max(1.0 - t, (flags & F_LATE) != 0u ? 1e-4 : 0.0) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
     // neither usable: if only one of the two samples is inside the frame, take that one
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : told ? 1.0 : exact && !none ? 0.0 : 1.0 - t;

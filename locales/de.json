@@ -363,6 +363,8 @@
     "setting.bvh_quality.label": "Raytracing-Struktur",
     "setting.camera_reprojection.about": "Dreht jedes Bild der Frame-Erzeugung mit deiner neuesten Mausbewegung, damit sich das Umsehen direkter anfühlt. Nur Maus, kein Controller. Braucht MVFG mit Auto oder einer Stufe wie 1.5x. Höher wirkt bei schnellen Drehungen direkter, dehnt aber die Bildränder stärker.",
     "setting.camera_reprojection.label": "Kamera-Reprojektion (MVFG)",
+    "setting.edge_fill.about": "Nimmt, was an den Bildrändern und neben dir ins Bild kommt, aus kurz zuvor gezeigten Bildern, statt das Bild zu dehnen. Kleine Drehungen beim Zielen folgen deiner Hand dann weiter. Braucht die Kamera-Reprojektion und außerdem die Drehrate oder „Beim Zielen der Hand folgen“.",
+    "setting.edge_fill.label": "Ränder aus früheren Bildern füllen (experimentell)",
     "setting.turning_rate.about": "Wie viele Bilder pro Sekunde du beim Drehen der Kamera siehst, in Prozent der Bildwiederholrate deines Monitors. Zwischen den Bildern der Frame-Erzeugung wird das letzte noch einmal gezeigt, mit der Maus weitergedreht. Nur die Drehung wird flüssiger, nicht was sich selbst bewegt. Braucht „Kamera-Reprojektion (MVFG)“ und „Eigene Warteschlange (Frame-Gen.)“. Höher kostet mehr Zeit der Grafikkarte.",
     "setting.turning_rate.label": "Drehrate (experimentell)",
     "setting.late_start.about": "Beginnt jedes Bild des Spiels so spät, wie die Grafikkarte es annehmen kann. Maus, Tasten und Controller wirken dadurch früher. Passt sich von selbst der Bildrate an. Hilft, wo die Grafikkarte bremst. Wirkt nicht mit „Limit echter Bilder“.",

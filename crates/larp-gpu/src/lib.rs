@@ -132,7 +132,7 @@ pub mod rthold;
 mod spared;
 pub mod dlss;
 pub mod betweens;
-mod seen;
+pub mod seen;
 pub mod latecam;
 pub mod latetick;
 pub mod smallturns;

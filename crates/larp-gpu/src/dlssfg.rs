@@ -645,6 +645,18 @@ pub fn small_turns_status() -> String {
     }
 }
 
+/// The same of what a turn uncovers, taken from earlier frames ([`crate::seen`]).
+pub fn edge_fill_status() -> String {
+    use larp_core::i18n;
+    if !crate::seen::fills() || !crate::latecam::wanted() {
+        String::new()
+    } else if running() != Some(Generator::Mvfg) || rate_of(Generator::Mvfg).is_none() {
+        i18n::text("status.turning_needs").to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// For the settings menu: whether the generator that is chosen, or taken with none
 /// chosen, makes pictures at any rate.
 pub fn makes_any_rate() -> bool {
@@ -1328,7 +1340,49 @@ fn plate(size: [u32; 2], format: DXGI_FORMAT) -> Option<crate::seen::Plate> {
         texture(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
     };
     let [color, depth] = betweens::kept_sizes(size);
-    Some(crate::seen::Plate { color: of(color, crate::mvfg::read_format(format))?, depth: of(depth, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT)? })
+    Some(crate::seen::Plate {
+        color: of(color, crate::mvfg::read_format(format))?,
+        depth: of(depth, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT)?,
+        of: None,
+    })
+}
+
+/// What a frame's pictures lack, from the frames kept ([`crate::mvfg::Frame::fill`]).
+struct Fills<'a> {
+    host: &'a Host,
+    pictures: &'a Pictures,
+    views: &'a betweens::Views,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    /// The camera turned so far that what was behind the player is a wide strip.
+    sharp: bool,
+    clock: std::cell::RefCell<&'a mut Option<Clock>>,
+    stamps: std::cell::RefCell<Vec<Option<u32>>>,
+}
+
+impl crate::mvfg::Fill for Fills<'_> {
+    fn ways(&self, k: usize) -> Vec<M4> {
+        self.views.to_made(k)
+    }
+
+    fn record(&self, list: &ID3D12GraphicsCommandList, k: usize, ends: &[[f64; 2]; 4]) {
+        let (Some(made), Some(depths), Some(as_made)) = (self.pictures.generated.get(k), self.pictures.depths.get(k), self.views.turn(k, [0.0; 2], self.size)) else {
+            return;
+        };
+        let (uav, target, pixel) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        let mut clock = self.clock.borrow_mut();
+        let stamp = clock.as_mut().and_then(|clock| clock.start(list));
+        // SAFETY: an open list; pictures of ours in the states they are generated in.
+        unsafe {
+            list.ResourceBarrier(&[transition(made, uav, target), transition(depths, uav, pixel)]);
+            betweens::fill(self.host, list, (made, self.format), depths, as_made, ends, self.sharp);
+            list.ResourceBarrier(&[transition(made, target, uav), transition(depths, pixel, uav)]);
+        }
+        if let Some(clock) = &**clock {
+            clock.end(list, stamp);
+        }
+        self.stamps.borrow_mut().push(stamp);
+    }
 }
 
 /// Our copies for a depth and a motion vector texture of the title: the
@@ -2497,8 +2551,10 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        // (What such a picture lacks is drawn into it.)
+        let drawn = D3D12_RESOURCE_DESC { Flags: if deep { desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { desc.Flags }, ..desc };
         let made = texture(&desc, PICTURE_REST).and_then(|kept| {
-            let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+            let generated = (0..count).map(|_| texture(&drawn, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
             Some((kept, generated))
         });
         let Some((kept, generated)) = made else {
@@ -3275,9 +3331,23 @@ pub(crate) fn present(
     let earlier = p.earlier.unwrap_or(view);
     // At a rate: the moments of this frame's pictures, none of them where it starts anew.
     let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step, generator == Generator::Mvfg && crate::latecam::wanted());
+    // This frame is kept for what the next ones lack, for good if it is one to keep.
+    if reset {
+        p.seen.forget();
+    }
+    let mut unseen = Vec::new();
+    let keeps = (generator == Generator::Mvfg && pictures.deep && !over.is_empty() && betweens::keeps(&host.device, crate::mvfg::read_format(format)))
+        .then(|| p.seen.take(&view.eye(), Instant::now(), (size[0], size[1], format.0), &mut unseen, || plate(size, format)))
+        .flatten()
+        .filter(|(_, for_good)| *for_good || crate::seen::fills());
+    if !unseen.is_empty() {
+        p.makes.retire(Box::new(unseen));
+    }
     // MVFG's are turned on with what the mouse did since: where the interface is apart from the picture, or it would turn too.
     let mut turns = Vec::new();
     let mut views = None;
+    // Whether they lack something at their edges or beside the player for it.
+    let mut uncovers = false;
     // Where its pictures' cameras stand between the two frames, if not by their time.
     let mut moments: Option<Vec<f32>> = None;
     let mut phases = phases;
@@ -3307,6 +3377,10 @@ pub(crate) fn present(
             moments = Some(at.iter().map(|&t| t as f32).collect());
             // (Nor are there any between those of a turn that goes in leaps.)
             if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.5 * wide {
+                // (This frame itself first, its colours as they are: along a turn it reaches farther than the pictures before it.)
+                let own = keeps.as_ref().filter(|_| crate::seen::fills());
+                let own = own.map(|(plate, _)| (Arc::new(crate::seen::Plate { color: pictures.kept.clone(), depth: plate.depth.clone(), of: Some(plate.clone()) }), view.eye().to(&view.eye())));
+                uncovers = turn > 0.01 || leads.iter().any(|(_, lead)| lead[0].hypot(lead[1]) > 0.01);
                 views = Some(Arc::new(betweens::Views {
                     looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
                     lacks: leads.iter().map(|&(t, l)| lead.lacks(t, l)).collect(),
@@ -3316,22 +3390,11 @@ pub(crate) fn present(
                     planes: inputs.planes,
                     depth_inverted: inputs.depth_inverted,
                     ends: leads.iter().map(|&(t, lead)| view.end_of(&earlier, t, lead, p.late.around.place())).collect(),
-                    seen: p.seen.from(&view.eye()),
+                    seen: own.into_iter().chain(p.seen.from(&view.eye())).collect(),
                 }));
             }
             turns.extend(leads.iter().map(|&(t, lead)| view.led(&earlier, t, lead, p.late.around.place())));
         }
-    }
-    // This frame is kept too, if it is one to keep.
-    if reset {
-        p.seen.forget();
-    }
-    let mut unseen = Vec::new();
-    let keeps = (generator == Generator::Mvfg && pictures.deep && !over.is_empty())
-        .then(|| p.seen.take(&view.eye(), Instant::now(), (size[0], size[1], format.0), &mut unseen, || plate(size, format)))
-        .flatten();
-    if !unseen.is_empty() {
-        p.makes.retire(Box::new(unseen));
     }
     let mut kept = false;
     let phases = phases;
@@ -3370,6 +3433,7 @@ pub(crate) fn present(
     let mut filled_retired = Vec::new();
     let mut clock = p.clock.take();
     let mut stamp = None;
+    let mut fill_stamps = Vec::new();
     // (Made here, its programs read from the disk or compiled, by a vendor's code or ours: the title's watchdog
     // waits for it. MVFG's took a minute on a player's slow disk, and the title was ended.)
     let making = feature
@@ -3412,11 +3476,27 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
+            // (Before its pictures are made, which look in it too.)
+            let mut after_copy = D3D12_RESOURCE_STATE_COPY_DEST;
+            if let Some((plate, for_good)) = &keeps {
+                let fill_stamp = clock.as_mut().and_then(|clock| clock.start(list));
+                let (deep, pixel, target) = (&inputs.copies.depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list.ResourceBarrier(&[
+                    transition(&pictures.kept, after_copy, PICTURE_REST),
+                    transition(deep, INPUT_REST, pixel),
+                    transition(&plate.color, pixel, target),
+                    transition(&plate.depth, pixel, target),
+                ]);
+                after_copy = PICTURE_REST;
+                let depth = (deep, crate::mvfg::read_format(DXGI_FORMAT(describe(deep).1.2)));
+                kept = betweens::keep(host, list, plate, (&pictures.kept, crate::mvfg::read_format(format)), depth, size, inputs.depth_inverted, *for_good);
+                list.ResourceBarrier(&[transition(deep, pixel, INPUT_REST), transition(&plate.color, target, pixel), transition(&plate.depth, target, pixel)]);
+                if let Some(clock) = &clock {
+                    clock.end(list, fill_stamp);
+                }
+                fill_stamps.push(fill_stamp);
+            }
+            list.ResourceBarrier(&[transition(&pictures.kept, after_copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
@@ -3540,6 +3620,11 @@ pub(crate) fn present(
                     }
                     Of::Mvfg(context) => {
                         crate::fgbars::left_out(bars, size[1]);
+                        // (No earlier frame to look in, or nothing missing: a walk uncovers a pixel or two, and MVFG has more of it.)
+                        let fills = views.as_ref().filter(|v| {
+                            kept && uncovers && crate::seen::fills() && v.seen.len() > 1 && betweens::fills(&host.device, format)
+                        });
+                        let fills = fills.map(|views| Fills { host, pictures: &pictures, views, size, format, sharp: view.turned_from(&earlier) > 0.07, clock: (&mut clock).into(), stamps: Default::default() });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -3560,12 +3645,14 @@ pub(crate) fn present(
                             camera: crate::mvfg::camera_on()
                                 .then(|| [single(&view.clip_to_clip_of(&earlier)), single(&earlier.clip_to_clip_of(&view))]),
                             turns: &turns,
+                            fill: fills.as_ref().map(|f| f as _),
                             depths: if views.is_some() { &pictures.depths } else { &[] },
                             around: if turns.is_empty() { 0.0 } else { (-p.late.around.place()[2]).clamp(0.0, 20.0) as f32 },
                             narrow: crate::mvfg::narrow(inputs.fov, inputs.render),
                             reset,
                         };
                         failure = context.generate(list, &frame, &mut mvfg_retired).err();
+                        fill_stamps.extend(fills.into_iter().flat_map(|fills| fills.stamps.into_inner()));
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -3584,24 +3671,17 @@ pub(crate) fn present(
                 }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
-            if let Some(plate) = &keeps {
-                let (deep, pixel, target) = (&inputs.copies.depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                list.ResourceBarrier(&[transition(deep, INPUT_REST, pixel), transition(&plate.color, pixel, target), transition(&plate.depth, pixel, target)]);
-                let depth = (deep, crate::mvfg::read_format(DXGI_FORMAT(describe(deep).1.2)));
-                kept = betweens::keep(host, list, plate, (&pictures.kept, crate::mvfg::read_format(format)), depth, size, inputs.depth_inverted);
-                list.ResourceBarrier(&[transition(deep, pixel, INPUT_REST), transition(&plate.color, target, pixel), transition(&plate.depth, target, pixel)]);
-            }
         }
         if let Some(clock) = &clock {
             clock.end(list, stamp);
         }
     });
     drop(making);
-    if let Some(plate) = keeps {
+    if let Some((plate, for_good)) = keeps {
         p.makes.retire(Box::new(plate.clone()));
-        if ran && kept {
+        if ran && kept && for_good {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::info!("turning: frames are kept for what comes into view beside the player (said once)"));
+            SAID.call_once(|| tracing::info!("turning: frames are kept for what comes into view beside the player and at the picture's edges (said once)"));
             p.seen.keep(view.eye(), Instant::now(), plate);
         }
     }
@@ -3611,7 +3691,12 @@ pub(crate) fn present(
         // (At a rate its pictures are timed from here.)
         let frame = if phases.is_some() { p.makes.sent } else { 0 };
         clock.sent_of(stamp, What::Made, &p.makes.fence, p.makes.sent, frame, None, None);
+        for stamp in fill_stamps {
+            clock.sent(stamp, What::Filled, &p.makes.fence, p.makes.sent);
+        }
     }
+    // (The frames kept that it looks in.)
+    p.makes.retire(Box::new(views.clone()));
     p.clock = clock;
     p.car = car;
     p.filled = filled;
@@ -3834,6 +3919,13 @@ fn shown_pacing(clock: &mut Clock) {
     let over = |ms: f64| times.iter().filter(|&&t| t > ms).count();
     let mean = |(sum, most, n): (f64, f64, u32)| (sum / f64::from(n.max(1)), most);
     let (making, waited, own_waited) = (mean(taken.making), mean(taken.waited), mean(taken.waited_later));
+    if taken.filling.2 != 0 {
+        tracing::info!(
+            "turning: keeping frames and filling from them took {:.2} ms of the card a frame of the title's, of {:.1} ms for generating",
+            taken.filling.0 / f64::from(taken.making.2.max(1)),
+            making.0
+        );
+    }
     let late = LATE.load(Relaxed);
     let dropped = [OVERDUE, OVERTAKEN, RESIZED].map(|why| {
         let now = DROPPED[why].load(Relaxed);

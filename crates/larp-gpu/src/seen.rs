@@ -4,18 +4,36 @@
 //! them. No picture of now has that; made up, it was a strip that waved or blurred along their outline. But the camera turned to
 //! where it looks, and on the way it saw most of it: so some of the title's own frames are kept, smaller, each with its depth
 //! and its camera, a few degrees apart, and the gap is looked up in them. (NVIDIA fills the holes of its Frame Warp from the
-//! frames before too.)
+//! frames before too.) The same goes for a picture's edges, past which a camera turned on looks: the frame just made is kept with them
+//! for that, however near the others it lies, as it reaches farther along a turn than the pictures before it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 type M4 = [[f64; 4]; 4];
 
-/// How many are kept.
-pub(crate) const KEPT: usize = 8;
+/// Asked for (`edge_fill` in the settings).
+static FILLS: AtomicBool = AtomicBool::new(true);
+
+/// Turns it on or off, also while the title runs.
+pub fn ask(on: bool) {
+    if FILLS.swap(on, Relaxed) != on {
+        tracing::info!("what a turn uncovers comes from earlier frames: {}", if on { "on" } else { "off" });
+    }
+}
+
+/// Whether what a picture lacks comes from the frames kept; else it is drawn out.
+pub(crate) fn fills() -> bool {
+    FILLS.load(Relaxed)
+}
+
+/// How many are looked in at most: the frame just made, and those kept.
+pub(crate) const SEEN: usize = 8;
+const KEPT: usize = SEEN - 1;
 /// And how many pairs of textures there are at most: some are still read as others take their place.
-const TEXTURES: usize = KEPT + 2;
+const TEXTURES: usize = SEEN + 4;
 /// One is kept where none looks so near its way (radians) from so near its place (metres), or that one is as old as that.
 const APART: f64 = 0.1;
 const ASIDE: f64 = 0.6;
@@ -28,6 +46,8 @@ const OLD: Duration = Duration::from_secs(20);
 pub(crate) struct Plate {
     pub(crate) color: ID3D12Resource,
     pub(crate) depth: ID3D12Resource,
+    /// Those the depth is of, where the colours are the frame's own: held as long as they are read.
+    pub(crate) of: Option<Arc<Plate>>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Plate {}
@@ -49,7 +69,7 @@ fn mul(a: &M4, b: &M4) -> M4 {
 
 impl Eye {
     /// Its clip space to `other`'s.
-    fn to(&self, other: &Eye) -> M4 {
+    pub(crate) fn to(&self, other: &Eye) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
     /// How far off `other` is: the angle between where they look, and metres.
@@ -58,6 +78,15 @@ impl Eye {
         let far = (0..3).map(|k| (self.to_world[3][k] - other.to_world[3][k]).powi(2)).sum::<f64>().sqrt();
         (along.clamp(-1.0, 1.0).acos(), far)
     }
+}
+
+/// The way from a camera's clip space, a little narrower: its picture's rim is not looked in.
+pub(crate) fn within(way: &M4) -> Option<M4> {
+    const IN: f64 = 0.99;
+    let mut m = crate::mvfg::inverse(way)?;
+    m[0] = m[0].map(|v| v * IN);
+    m[1] = m[1].map(|v| v * IN);
+    Some(m)
 }
 
 struct Kept<P> {
@@ -92,9 +121,9 @@ impl<P> Memory<P> {
         std::mem::take(&mut self.plates)
     }
 
-    /// The textures for a frame of `of` seen by `eye`, if it is one to keep: to be drawn into, and [`Memory::keep`] called then.
-    /// Those of another size come back in `old`.
-    pub(crate) fn take(&mut self, eye: &Eye, now: Instant, of: (u32, u32, i32), old: &mut Vec<Arc<P>>, make: impl FnOnce() -> Option<P>) -> Option<Arc<P>> {
+    /// The textures for a frame of `of` seen by `eye`, if some are free, and whether it is one to keep: to be drawn into, and
+    /// [`Memory::keep`] called then for one to keep. Those of another size come back in `old`.
+    pub(crate) fn take(&mut self, eye: &Eye, now: Instant, of: (u32, u32, i32), old: &mut Vec<Arc<P>>, make: impl FnOnce() -> Option<P>) -> Option<(Arc<P>, bool)> {
         if self.of != of {
             old.extend(self.clear());
             self.of = of;
@@ -105,24 +134,24 @@ impl<P> Memory<P> {
             angle < APART && far < ASIDE
         };
         // (Not the nearest anew with each frame: in a slow turn that one would go along, and nothing be left behind.)
-        if self.kept.iter().any(|k| near(k) && now.saturating_duration_since(k.at) < FRESH) {
-            return None;
-        }
-        self.kept.retain(|k| !near(k));
-        if self.kept.len() >= KEPT {
-            let oldest = (0..self.kept.len()).min_by_key(|&i| self.kept[i].at)?;
-            self.kept.remove(oldest);
+        let keeps = !self.kept.iter().any(|k| near(k) && now.saturating_duration_since(k.at) < FRESH);
+        if keeps {
+            self.kept.retain(|k| !near(k));
+            if self.kept.len() >= KEPT {
+                let oldest = (0..self.kept.len()).min_by_key(|&i| self.kept[i].at)?;
+                self.kept.remove(oldest);
+            }
         }
         // (One that no list may still read: only this holds it.)
         if let Some(free) = self.plates.iter().find(|p| Arc::strong_count(p) == 1) {
-            return Some(free.clone());
+            return Some((free.clone(), keeps));
         }
         if self.plates.len() >= TEXTURES {
             return None;
         }
         let made = Arc::new(make()?);
         self.plates.push(made.clone());
-        Some(made)
+        Some((made, keeps))
     }
 
     pub(crate) fn keep(&mut self, eye: Eye, at: Instant, plate: Arc<P>) {
@@ -156,15 +185,17 @@ mod tests {
             let (mut memory, start, mut made, mut old) = (Memory::<u32>::default(), Instant::now(), 0, Vec::new());
             for k in 0..200 {
                 let (eye, now) = (eye(f64::from(k) * step, 0.0), start + Duration::from_millis(50 * k as u64));
-                if let Some(plate) = memory.take(&eye, now, (1, 1, 1), &mut old, || { made += 1; Some(made) }) {
-                    memory.keep(eye, now, plate);
+                match memory.take(&eye, now, (1, 1, 1), &mut old, || { made += 1; Some(made) }) {
+                    Some((plate, true)) => memory.keep(eye, now, plate),
+                    // (Each has one to be drawn into, kept or not.)
+                    other => assert!(other.is_some()),
                 }
             }
             let last = eye(199.0 * step, 0.0);
             let mut off: Vec<f64> = memory.kept.iter().map(|k| k.eye.off(&last).0.to_degrees()).collect();
             off.sort_by(f64::total_cmp);
             assert!(memory.kept.len() == KEPT && made <= KEPT as u32 + 1, "{step}: {} {made}", memory.kept.len());
-            assert!(off[7] - off[0] > 30.0 && off.windows(2).all(|w| w[1] - w[0] > 5.0), "{step}: {off:?}");
+            assert!(off[KEPT - 1] - off[0] > 25.0 && off.windows(2).all(|w| w[1] - w[0] > 5.0), "{step}: {off:?}");
         }
     }
 
@@ -175,7 +206,7 @@ mod tests {
         let (mut held, mut n) = (Vec::new(), 0);
         for k in 0..40 {
             let eye = eye(f64::from(k) * 10.0, 0.0);
-            if let Some(plate) = memory.take(&eye, at, (1, 1, 1), &mut old, || { n += 1; Some(n) }) {
+            if let Some((plate, _)) = memory.take(&eye, at, (1, 1, 1), &mut old, || { n += 1; Some(n) }) {
                 assert!(!held.iter().any(|h| Arc::ptr_eq(h, &plate)));
                 held.push(plate.clone());
                 memory.keep(eye, at, plate);
@@ -183,7 +214,7 @@ mod tests {
         }
         assert_eq!(held.len(), TEXTURES);
         assert!(memory.from(&eye(0.0, 9.0)).is_empty() && !memory.from(&eye(0.0, 0.0)).is_empty());
-        assert!(memory.take(&eye(0.0, 0.0), at, (2, 1, 1), &mut old, || Some(99)).is_some_and(|p| *p == 99));
+        assert!(memory.take(&eye(0.0, 0.0), at, (2, 1, 1), &mut old, || Some(99)).is_some_and(|p| *p.0 == 99));
         assert_eq!(old.len(), TEXTURES);
     }
 

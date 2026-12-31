@@ -63,18 +63,23 @@ pub fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
-/// Degrees up to which a picture is turned on by all there is, and the most. (At 6 what stood behind the player was seen twice.)
-const WHOLE: f64 = 2.5;
-const MOST: f64 = 4.5;
+/// Degrees up to which a picture is turned on by all there is, over how many more it gets hard, and the most: where what it
+/// lacks at its edges and beside the player comes from the frames kept ([`crate::seen`]), and where it is drawn out. (There
+/// at 6 what stood behind the player was seen twice.)
+const FILLED: [f64; 3] = [4.0, 1.2, 8.0];
+const DRAWN_OUT: [f64; 3] = [2.5, 0.6, 4.5];
 
 /// The part of a turn of `far` radians that a picture is turned on by.
 pub(crate) fn share(far: f64) -> f64 {
-    let whole = WHOLE.to_radians();
+    share_of(far, if crate::seen::fills() { FILLED } else { DRAWN_OUT })
+}
+
+fn share_of(far: f64, limits: [f64; 3]) -> f64 {
+    let [whole, more, most] = limits.map(f64::to_radians);
     if far <= whole {
         return 1.0;
     }
-    let more = 0.6f64.to_radians();
-    (whole + more * (1.0 + (far - whole) / more).ln()).min(MOST.to_radians()) / far
+    (whole + more * (1.0 + (far - whole) / more).ln()).min(most) / far
 }
 
 /// Since the last line in the log: pictures turned on, those by all there was, and the degrees there were and were turned.
@@ -136,17 +141,19 @@ mod tests {
 
     #[test]
     fn small_turns_are_whole_and_large_ones_neither_stand_nor_go_back() {
-        let by = |far: f64| (share(far.to_radians()) * far, far);
-        for far in [0.01, 0.5, 1.0, 2.0, 2.5] {
-            assert_eq!(by(far).0, far);
-        }
-        let mut last = 0.0;
-        for k in 1..400 {
-            let now = by(f64::from(k) * 0.1).0;
-            assert!(now >= last - 1e-9 && now - last <= 0.1 + 1e-9 && now <= MOST + 1e-9, "{k}: {last} {now}");
-            // (Up to some fifteen degrees it still goes on.)
-            assert!(k > 150 || now > last + 0.001, "{k}");
-            last = now;
+        for limits in [FILLED, DRAWN_OUT] {
+            let by = |far: f64| share_of(far.to_radians(), limits) * far;
+            for part in [0.01, 0.5, 1.0] {
+                assert_eq!(by(part * limits[0]), part * limits[0]);
+            }
+            let mut last = 0.0;
+            for k in 1..400 {
+                let now = by(f64::from(k) * 0.1);
+                assert!(now >= last - 1e-9 && now - last <= 0.1 + 1e-9 && now <= limits[2] + 1e-9, "{k}: {last} {now}");
+                // (Up to some fifteen degrees it still goes on.)
+                assert!(k > 150 || now > last + 0.001, "{k}");
+                last = now;
+            }
         }
     }
 }

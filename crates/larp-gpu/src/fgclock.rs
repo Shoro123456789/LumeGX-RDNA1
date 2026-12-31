@@ -21,6 +21,8 @@ const SLOTS: u32 = 64;
 pub(crate) enum What {
     /// The list that generates.
     Made,
+    /// What of that keeps a frame and fills a picture from those kept ([`crate::seen`]).
+    Filled,
     /// A picture's list, of those shown the first generated one or not.
     Shown { first: bool },
 }
@@ -75,6 +77,8 @@ pub(crate) struct Counts {
     /// Generating, and the wait of its first picture: summed, the longest, how many.
     pub(crate) making: (f64, f64, u32),
     pub(crate) waited: (f64, f64, u32),
+    /// Filling pictures from frames kept.
+    pub(crate) filling: (f64, f64, u32),
     /// The same of the other pictures, from when their lists were sent: the card
     /// was at the title's work, or the buffer was not free. Above the shortest seen:
     /// a driver's clock for this can be off from its stamps (15 ms on an RDNA4 card).
@@ -109,6 +113,7 @@ impl Counts {
                 add(&mut self.making, took);
                 self.made = Some(to);
             }
+            What::Filled => add(&mut self.filling, ms(from, to)),
             What::Shown { first } => {
                 if let Some(made) = self.made.take_if(|_| first) {
                     let waited = ms(made, from);
@@ -255,7 +260,7 @@ impl Clock {
                     What::Shown { first } => self.counts.place(n.frame, first, n.place, to, &mut self.places),
                     // (A frame whose pictures are all timed from when it was made.)
                     What::Made if n.frame != 0 => self.counts.place(n.frame, true, None, to, &mut self.places),
-                    What::Made => {}
+                    What::Made | What::Filled => {}
                 }
             }
             self.noted.pop_front();

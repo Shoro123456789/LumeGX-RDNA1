@@ -363,6 +363,8 @@
     "setting.bvh_quality.label": "光追结构品质",
     "setting.camera_reprojection.about": "按最新的鼠标移动转动帧生成显示的每帧画面，使转动视角更跟手。仅限鼠标，不含手柄。需要 MVFG 设为 Auto 或 1.5x 之类的倍数。越高，快速转动时越跟手，但画面边缘拉伸越明显。",
     "setting.camera_reprojection.label": "镜头重投影 (MVFG)",
+    "setting.edge_fill.about": "屏幕边缘和角色旁边新出现的部分取自刚刚显示过的帧，不再拉伸画面。瞄准时的小幅转动也能跟手更远。需要镜头重投影，以及转动帧率或“瞄准时小幅转动跟手”。",
+    "setting.edge_fill.label": "用之前的帧填充边缘（实验性）",
     "setting.turning_rate.about": "转动镜头时每秒显示多少画面，以屏幕刷新率的百分比表示。在帧生成的画面之间，会再次显示上一张，并随鼠标转动。只有镜头转动更流畅，自行移动的物体不会。需要“镜头重投影 (MVFG)”和“帧生成使用单独队列”。数值越高，显卡负担越大。",
     "setting.turning_rate.label": "转动帧率（实验性）",
     "setting.late_start.about": "让游戏的每一帧在显卡来得及处理的最晚时刻才开始，使鼠标、按键和手柄的操作更快显示。会自动跟随帧率，无需设置上限。适用于显卡为瓶颈时。启用“真实帧上限”时无效。",
