@@ -48,6 +48,7 @@ pub(crate) struct Plate {
     pub(crate) depth: ID3D12Resource,
     /// How much brighter each frame looked in would be in this one's light ([`crate::betweens::gains`]); of the frame just made.
     pub(crate) gains: ID3D12Resource,
+    pub(crate) sums: ID3D12Resource,
     /// Those the depth is of, where the colours are the frame's own: held as long as they are read.
     pub(crate) of: Option<Arc<Plate>>,
 }

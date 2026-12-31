@@ -248,7 +248,7 @@ impl Views {
             to: [[0.0; 4]; 3],
             around: [x, y, z, (0.35 * far).clamp(0.8, 2.5) as f32],
             lens: [(1.0 / self.to_clip[0][0]) as f32, (1.0 / self.to_clip[1][1]) as f32, self.planes[0], self.planes[1]],
-            size: [crate::seen::SEEN as f32, 1.0],
+            size: GAINS_SIZE.map(|s| s as f32),
             depth_inverted: self.depth_inverted.into(),
             seen: seen.len() as u32,
         };
@@ -422,7 +422,8 @@ Texture2D<float4> picture : register(t0);
 Texture2D<float4> depths : register(t1);
 Texture2D<float4> seen_color[8] : register(t2);
 Texture2D<float4> seen_depth[8] : register(t10);
-Texture2D<float4> gains : register(t18); // of each, how much brighter it would be now (`brighter`); its alpha 0: not known
+// Of each, how much brighter it would be now (`brighter`), the ground and, below, the sky; its alpha 0: not known.
+Texture2D<float4> gains : register(t18);
 SamplerState linearClamp : register(s0);
 
 float4 corner(uint id : SV_VertexID) : SV_Position
@@ -523,46 +524,89 @@ float4 sharp(float2 u) { return sharp_of(picture, size, u); }
 // this of one goes to that of the other by a factor, and a power for its contrast.
 float3 as_light(float3 c) { c = clamp(c, 0.004, 1.0); return c / (1.02 - c); }
 float3 brighter(float3 c, float2 by) { const float3 l = by.x * pow(as_light(c), by.y); return 1.02 * l / (1.0 + l); }
-// What was seen at `u` of the picture turned on, `rz` deep as what is beside it, in one of the frames kept: the nearest in which
-// nothing stood before it. `nearer`: none that is nearer than that part of the depth given; 0: at an edge,
-// where `rz` says nothing (it was the picture's rim's, now a branch's and now the sky's, and the trees there came out in torn
-// rows): as that frame has it, from far away on.
-bool seen_there(float2 u, float rz, float nearer, out float4 there)
+// Where a place of the picture turned on, `rz` deep, is in frame `i` of those kept: where, and how far away.
+float3 in_frame(uint i, float2 u, float rz)
+{
+    const float4 p = float4(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0, inverted != 0u ? rz : 1.0 - rz, 1.0);
+    const float4 c = float4(dot(p, to_seen[i][0]), dot(p, to_seen[i][1]), dot(p, to_seen[i][2]), dot(p, to_seen[i][3]));
+    if (c.w < 1e-4)
+        return float3(-1.0, -1.0, 0.0);
+    const float z = c.z / c.w;
+    return float3(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5, min(meters(inverted != 0u ? z : 1.0 - z), 1e4));
+}
+bool in_it(float2 q) { return all(q > 0.002) && all(q < 0.998); }
+// Whether what a frame shows at `q`, so far away, is the player.
+bool is_player(float2 q, float away)
+{
+    return length((float3((q * 2.0 - 1.0) * float2(1.0, -1.0) * lens.xy * away, -away) - around.xyz) * float3(1.0, 0.6, 1.0)) < 1.6 * around.w;
+}
+// What was seen at `u` of the picture turned on in one of the frames kept, no nearer than `nearest` metres: along the line of
+// sight from there on, the first that a frame shows on it. (By a guess of how far away it is, put right by what is there, near
+// plants and crates came out over and over beside each other, and trees before the sky in torn rows.)
+bool seen_there(float2 u, float nearest, out float4 there)
 {
     there = float4(0.0, 0.0, 0.0, 0.0);
     bool found = false;
-    [unroll] for (uint i = 0; i < 8; ++i)
-        [branch] if (!found && i < seen && gains.Load(int3(i, 0, 0)).a > 0.0)
+    // (Nothing nearer than the player: a leaf the camera brushed was before the whole picture.)
+    const float from = 1.0 / max(nearest, max(length(around.xyz), 1.2));
+    // (One loop for all the frames: written out for each it took the compiler a minute.)
+    [loop] for (uint i = 0; i < min(seen, 8u) && !found; ++i)
+        [branch] if (gains.Load(int3(i, 0, 0)).a > 0.0)
         {
             uint w, h;
-            seen_depth[i].GetDimensions(w, h);
-            float2 q = float2(0.0, 0.0);
-            float deep = rz, is = 0.0, should = 1.0;
-            bool in_it = true;
-            // (As deep as what is beside it is only a guess, and near ground came out steps too high or low: so as deep as that
-            // frame has it where the guess leads, and again.)
-            [unroll] for (int k = 0; k < 3; ++k)
+            seen_depth[NonUniformResourceIndex(i)].GetDimensions(w, h);
+            const float2 most = float2(w, h);
+            const float3 end = in_frame(i, u, 0.0);
+            // (As many steps as it takes for each to be of a hand's breadth on the screen.)
+            const float3 start = in_frame(i, u, rz_at(1.0 / from));
+            const int steps = clamp(int(length((start.xy - end.xy) * float2(16.0, 9.0)) * 4.0) + 1, 2, 20);
+            float before = 0.0;
+            bool hit = false;
+            float3 at = end;
+            float is = 0.0;
+            [loop] for (int k = 0; k <= steps && !hit; ++k)
             {
-                deep = k == 0 ? deep : rz_at(min(meters(deep), 1e4) * is / max(should, 1e-3));
-                const float4 p = float4(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0, inverted != 0u ? deep : 1.0 - deep, 1.0);
-                const float4 c = float4(dot(p, to_seen[i][0]), dot(p, to_seen[i][1]), dot(p, to_seen[i][2]), dot(p, to_seen[i][3]));
-                q = float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
-                in_it = in_it && c.w > 1e-4 && all(q > 0.002) && all(q < 0.998);
-                const float z = c.z / c.w;
-                is = min(meters(seen_depth[i].Load(int3(saturate(q) * float2(w, h), 0)).x), 1e4);
-                should = min(meters(inverted != 0u ? z : 1.0 - z), 1e4);
+                const float part = float(k) / float(steps);
+                float3 p = k == steps ? end : in_frame(i, u, rz_at(1.0 / (from * (1.0 - part))));
+                float d = in_it(p.xy) ? min(meters(seen_depth[NonUniformResourceIndex(i)].Load(int3(p.xy * most, 0)).x), 1e4) : 1e9;
+                if (d > p.z * 1.02 && k != steps)
+                {
+                    before = part;
+                    continue;
+                }
+                // Past what is there: where between the last step and this one the line comes to it.
+                float lo = before, hi = part;
+                [loop] for (int l = 0; l < 4 && k != 0; ++l)
+                {
+                    const float mid = 0.5 * (lo + hi);
+                    const float3 m = in_frame(i, u, rz_at(1.0 / max(from * (1.0 - mid), 1e-4)));
+                    const float dm = in_it(m.xy) ? min(meters(seen_depth[NonUniformResourceIndex(i)].Load(int3(m.xy * most, 0)).x), 1e4) : 1e9;
+                    if (dm > m.z * 1.02)
+                        lo = mid;
+                    else
+                    {
+                        hi = mid;
+                        p = m;
+                        d = dm;
+                    }
+                }
+                // (Else it goes on behind that; and for what is far away its own distance matters little.)
+                if (in_it(p.xy) && (d > 0.8 * p.z || k == steps && d > 12.0) && !is_player(p.xy, d))
+                {
+                    hit = true;
+                    at = p;
+                    is = d;
+                }
+                before = part;
             }
-            const float3 off = (float3((q * 2.0 - 1.0) * float2(1.0, -1.0) * lens.xy * is, -is) - around.xyz) * float3(1.0, 0.6, 1.0);
-            // (Much nearer than all about it is now: a car or a walker that stood there, and went on.)
-            const bool there_now = min(meters(deep), 1e4) > nearer * min(meters(rz), 1e4);
-            [branch] if (in_it && (nearer == 0.0 || there_now && is > 0.6 * should) && length(off) > 1.6 * around.w)
+            [branch] if (hit)
             {
                 float2 wide;
-                seen_color[i].GetDimensions(wide.x, wide.y);
-                there = sharp_of(seen_color[i], wide, q);
+                seen_color[NonUniformResourceIndex(i)].GetDimensions(wide.x, wide.y);
+                there = sharp_of(seen_color[NonUniformResourceIndex(i)], wide, at.xy);
                 // (The frame just made is in its own light.)
                 if (i != 0)
-                    there.rgb = brighter(there.rgb, gains.Load(int3(i, 0, 0)).xy);
+                    there.rgb = brighter(there.rgb, gains.Load(int3(i, is >= 9999.0 ? 1 : 0, 0)).xy);
                 found = true;
             }
         }
@@ -620,7 +664,7 @@ float4 turned(float4 pos : SV_Position) : SV_Target
     {
         // Neither: it was behind the player. From what was seen before; else drawn out from beside it.
         float4 there;
-        if (seen_there(u, depth_at(u), 0.6, there))
+        if (seen_there(u, 0.6 * min(meters(depth_at(u)), 1e4), there))
             return there;
         from = u - beside(u) * g;
     }
@@ -629,7 +673,7 @@ float4 turned(float4 pos : SV_Position) : SV_Target
         // Past the picture's edges: what was seen there.
         const float2 most = 1.0 - 0.5 / size;
         float4 there;
-        if ((any(from < 0.5 / size) || any(from > most)) && seen_there(u, 0.0, 0.0, there))
+        if ((any(from < 0.5 / size) || any(from > most)) && seen_there(u, 0.0, there))
         {
             // (Over a few pixels: what is close to the camera does not go quite the same way in both.)
             const float2 past = max(-from, from - 1.0) * size;
@@ -674,48 +718,59 @@ float4 filled(float4 pos : SV_Position) : SV_Target
     const float4 in_ = float4(pos.xy, size - pos.xy) - float4(ends[0].x + ends[0].y * pos.y, ends[1].x + ends[1].y * pos.x, ends[0].z + ends[0].w * pos.y, ends[1].z + ends[1].w * pos.x);
     const bool edge = any(in_ < 6.0);
     const float on = edge ? saturate(2.0 * none) : saturate(2.5 * none - 0.75);
-    if (on <= 0.0 || !edge && (seen_ & 512u) == 0u || !seen_there(u, edge ? 0.0 : deep, edge ? 0.0 : 0.6, there))
+    if (on <= 0.0 || !edge && (seen_ & 512u) == 0u || !seen_there(u, edge ? 0.0 : 0.6 * min(meters(deep), 1e4), there))
         discard;
     return float4(there.rgb, on);
 }
-// How much brighter the frame kept that this pixel is of (0: the title's own of now) would be in the light of now: by what both
-// show, on a grid.
-float4 gain(float4 pos : SV_Position) : SV_Target
+// How much brighter a frame kept would be in the light of now, by what both show, on a grid. This first sums over a few places of
+// it each (one pixel for all of them took the card milliseconds: it did them one after the other): across, the frames, the
+// ground of each and then the sky.
+float4 sum(float4 pos : SV_Position) : SV_Target
 {
-    const uint i = uint(pos.x);
-    if (i == 0u)
-        return 1.0;
-    // (The sums of the two, and of their squares.)
+    const uint i = uint(pos.x) & 7u;
+    const bool sky = pos.x >= 8.0;
     float4 sums = 0.0;
-    float n = 0.0;
-    float2 half_;
-    seen_color[1].GetDimensions(half_.x, half_.y);
+    if (i == 0u || i >= seen)
+        return sums;
     uint w, h;
     seen_depth[0].GetDimensions(w, h);
-    [unroll] for (uint k = 1; k < 8; ++k)
-        [branch] if (k == i && i < seen)
-            [loop] for (int j = 0; j < 40 * 22; ++j)
-            {
-                // (Where a sample is of just what one of the smaller colours kept is of.)
-                const float2 u = (floor((float2(j % 40, j / 40) + 0.5) / float2(40.0, 22.0) * half_) + 0.5) / half_;
-                const float rz = seen_depth[0].Load(int3(u * float2(w, h), 0)).x, at = min(meters(rz), 1e4);
-                const float4 p = float4(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0, inverted != 0u ? rz : 1.0 - rz, 1.0);
-                const float4 c = float4(dot(p, to_seen[k][0]), dot(p, to_seen[k][1]), dot(p, to_seen[k][2]), dot(p, to_seen[k][3]));
-                const float2 q = float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
-                const float3 off = (float3(p.xy * lens.xy * at, -at) - around.xyz) * float3(1.0, 0.6, 1.0);
-                if (c.w < 1e-4 || any(q < 0.01) || any(q > 0.99) || length(off) < 1.6 * around.w)
-                    continue;
-                const float z = c.z / c.w, is = min(meters(seen_depth[k].Load(int3(q * float2(w, h), 0)).x), 1e4), should = min(meters(inverted != 0u ? z : 1.0 - z), 1e4);
-                if (abs(is - should) > 0.15 * should + 0.2)
-                    continue;
-                const float3 a = picture.SampleLevel(linearClamp, u, 0.0).rgb, b = seen_color[k].SampleLevel(linearClamp, q, 0.0).rgb;
-                // (What is white in either says nothing.)
-                if (max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))) > 0.93)
-                    continue;
-                const float now = log(dot(as_light(a), 1.0 / 3.0)), then_ = log(dot(as_light(b), 1.0 / 3.0));
-                sums += float4(now, then_, now * now, then_ * then_);
-                n += 1.0;
-            }
+    float2 half_;
+    seen_color[1].GetDimensions(half_.x, half_.y);
+    [loop] for (int j = 0; j < 14; ++j)
+    {
+        const int n = int(pos.y) * 14 + j;
+        // (Where a sample is of just what one of the smaller colours kept is of.)
+        const float2 u = (floor((float2(n % 32, n / 32) + 0.5) / float2(32.0, 28.0) * half_) + 0.5) / half_;
+        const float rz = seen_depth[0].Load(int3(u * float2(w, h), 0)).x, away = min(meters(rz), 1e4);
+        const float3 p = in_frame(i, u, rz);
+        if ((away >= 9999.0) != sky || !in_it(p.xy) || is_player(u, away))
+            continue;
+        const float is = min(meters(seen_depth[NonUniformResourceIndex(i)].Load(int3(p.xy * float2(w, h), 0)).x), 1e4);
+        if (abs(is - p.z) > 0.15 * p.z + 0.2)
+            continue;
+        const float3 a = picture.SampleLevel(linearClamp, u, 0.0).rgb, b = seen_color[NonUniformResourceIndex(i)].SampleLevel(linearClamp, p.xy, 0.0).rgb;
+        // (What is white in either says nothing.)
+        if (max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))) > 0.96)
+            continue;
+        const float now = log(dot(as_light(a), 1.0 / 3.0)), then_ = log(dot(as_light(b), 1.0 / 3.0));
+        // (How many: in the first too, by the thousand, which none of the sums come near.)
+        sums += float4(now + 1000.0, then_, now * now, then_ * then_);
+    }
+    return sums;
+}
+// And this puts those together (`gains`: the sums).
+float4 of_sums(int across)
+{
+    float4 sums = 0.0;
+    float n = 0.0;
+    [loop] for (int y = 0; y < 64; ++y)
+    {
+        float4 one = gains.Load(int3(across, y, 0));
+        const float some = round(one.x / 1000.0);
+        one.x -= 1000.0 * some;
+        sums += one;
+        n += some;
+    }
     if (n < 24.0)
         return 0.0;
     sums /= n;
@@ -723,6 +778,14 @@ float4 gain(float4 pos : SV_Position) : SV_Target
     const float2 spread = sqrt(max(sums.zw - sums.xy * sums.xy, 0.0) + 0.02);
     const float power = clamp(spread.x / spread.y, 0.7, 1.4);
     return float4(exp(clamp(sums.x - power * sums.y, -2.0, 2.0)), power, 0.0, 1.0);
+}
+float4 gain(float4 pos : SV_Position) : SV_Target
+{
+    const int i = int(pos.x);
+    if (i == 0)
+        return 1.0;
+    const float4 own = of_sums(i + (pos.y >= 1.0 ? 8 : 0)), other = of_sums(i + (pos.y >= 1.0 ? 0 : 8));
+    return own.a > 0.0 ? own : other;
 }
 // To keep a frame (`crate::seen`): its colours, half as large, and its depth, the nearest about each place.
 float4 keep_color(float4 pos : SV_Position) : SV_Target
@@ -759,7 +822,8 @@ enum Draws {
     Turned,
     /// What none of its frames showed of a picture MVFG made.
     Filled,
-    /// How much brighter the frames kept would be now.
+    /// How much brighter the frames kept would be now: sums over parts of them, and what those say.
+    Sums,
     Gains,
     /// A frame's colours, and its depth, to be kept.
     Color,
@@ -904,6 +968,7 @@ impl Pass {
         let ps = match draws {
             Draws::Turned => s!("turned"),
             Draws::Filled => s!("filled"),
+            Draws::Sums => s!("sum"),
             Draws::Gains => s!("gain"),
             Draws::Color => s!("keep_color"),
             Draws::Depth => s!("keep_depth"),
@@ -953,6 +1018,13 @@ impl Pass {
     }
 }
 
+/// The programs compiled ahead, into the cache: at their first use, in a turn, the picture would stand.
+pub(crate) fn warm() -> bool {
+    use windows::core::s;
+    let all = [s!("turned"), s!("filled"), s!("sum"), s!("gain"), s!("keep_color"), s!("keep_depth")];
+    crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok() && all.iter().all(|&ps| crate::host::compile(SOURCE, ps, s!("ps_5_1")).is_ok())
+}
+
 /// Whether what draws them is there for a buffer of `format`; the first call makes it.
 pub(crate) fn ready(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     pass(device).is_some_and(|pass| pass.pipeline(device, Draws::Turned, format).is_some())
@@ -971,13 +1043,24 @@ pub(crate) fn record(
     draw(host, list, Draws::Turned, back, (Some(picture.0), picture.1), (depths, DXGI_FORMAT_R16_FLOAT), turned, &[])
 }
 
-/// The format of [`crate::seen::Plate::gains`].
+/// The format and size of [`crate::seen::Plate::gains`], and of the sums before it.
 pub(crate) const GAINS: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+pub(crate) const GAINS_SIZE: [u32; 2] = [crate::seen::SEEN as u32, 2];
+pub(crate) const SUMS: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+pub(crate) const SUMS_SIZE: [u32; 2] = [2 * crate::seen::SEEN as u32, 64];
 
 /// Records into `list` how much brighter each frame kept would be in the light of the title's own `picture` of now, into that
-/// one's `gains`, a render target now ([`Views::from_own`]).
-pub(crate) fn gains(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, gains: &ID3D12Resource, picture: (&ID3D12Resource, DXGI_FORMAT), depths: &ID3D12Resource, from_own: &Turned) -> bool {
-    draw(host, list, Draws::Gains, (gains, GAINS), (Some(picture.0), picture.1), (depths, DXGI_FORMAT_R16_FLOAT), from_own, &[])
+/// one's `plate` ([`Views::from_own`]), whose textures are readable by pixel shaders before and after.
+pub(crate) fn gains(host: &crate::host::Host, list: &ID3D12GraphicsCommandList, plate: &crate::seen::Plate, picture: (&ID3D12Resource, DXGI_FORMAT), mut from_own: Turned) {
+    let (pixel, target) = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    for (draws, of, format, size) in [(Draws::Sums, &plate.sums, SUMS, SUMS_SIZE), (Draws::Gains, &plate.gains, GAINS, GAINS_SIZE)] {
+        from_own.turn.size = size.map(|s| s as f32);
+        // SAFETY: an open list; our textures, in those states.
+        unsafe { list.ResourceBarrier(&[crate::host::transition(of, pixel, target)]) };
+        draw(host, list, draws, (of, format), (Some(picture.0), picture.1), (&plate.depth, DXGI_FORMAT_R16_FLOAT), &from_own, &[]);
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&[crate::host::transition(of, target, pixel)]) };
+    }
 }
 
 /// Where a picture of `size` whose two frames end so far in from its edges is to be filled, and `beside` the player, if there.
@@ -1009,7 +1092,7 @@ pub(crate) fn fills(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 }
 pub(crate) fn keeps(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     pass(device).is_some_and(|pass| {
-        pass.pipeline(device, Draws::Color, format).is_some() && pass.pipeline(device, Draws::Gains, GAINS).is_some() && pass.pipeline(device, Draws::Depth, DXGI_FORMAT_R16_FLOAT).is_some()
+        pass.pipeline(device, Draws::Color, format).is_some() && pass.pipeline(device, Draws::Sums, SUMS).is_some() && pass.pipeline(device, Draws::Gains, GAINS).is_some() && pass.pipeline(device, Draws::Depth, DXGI_FORMAT_R16_FLOAT).is_some()
     })
 }
 
@@ -1072,7 +1155,11 @@ fn draw(
     read.extend((0..crate::seen::SEEN).map(|i| (kept(i, true), picture.1)));
     read.extend((0..crate::seen::SEEN).map(|i| (kept(i, false), DXGI_FORMAT_R16_FLOAT)));
     // (Not as they are drawn.)
-    read.push((seen.first().filter(|_| draws != Draws::Gains).map(|(plate, _)| &plate.gains), GAINS));
+    read.push(match draws {
+        Draws::Sums => (None, GAINS),
+        Draws::Gains => (seen.first().map(|(plate, _)| &plate.sums), SUMS),
+        _ => (seen.first().map(|(plate, _)| &plate.gains), GAINS),
+    });
     // SAFETY: an open list; the slots of our heap and buffer for this draw; live resources and objects (the pass's own live as
     // long as the process). No more ways than there is room for are written.
     unsafe {

@@ -1343,7 +1343,8 @@ fn plate(size: [u32; 2], format: DXGI_FORMAT) -> Option<crate::seen::Plate> {
     Some(crate::seen::Plate {
         color: of(color, crate::mvfg::read_format(format))?,
         depth: of(depth, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT)?,
-        gains: of([crate::seen::SEEN as u32, 1], betweens::GAINS)?,
+        gains: of(betweens::GAINS_SIZE, betweens::GAINS)?,
+        sums: of(betweens::SUMS_SIZE, betweens::SUMS)?,
         of: None,
     })
 }
@@ -3382,7 +3383,7 @@ pub(crate) fn present(
             // (Nor are there any between those of a turn that goes in leaps.)
             if !pictures.depths.is_empty() && !over.is_empty() && turn < 0.5 * wide {
                 // (This frame itself first, its colours as they are: along a turn it reaches farther than the pictures before it.)
-                let own = keeps.as_ref().map(|(plate, _)| (Arc::new(crate::seen::Plate { color: pictures.kept.clone(), depth: plate.depth.clone(), gains: plate.gains.clone(), of: Some(plate.clone()) }), view.eye().to(&view.eye())));
+                let own = keeps.as_ref().map(|(plate, _)| (Arc::new(crate::seen::Plate { color: pictures.kept.clone(), depth: plate.depth.clone(), gains: plate.gains.clone(), sums: plate.sums.clone(), of: Some(plate.clone()) }), view.eye().to(&view.eye())));
                 uncovers = turn > 0.01 || leads.iter().any(|(_, lead)| lead[0].hypot(lead[1]) > 0.01);
                 views = Some(Arc::new(betweens::Views {
                     looks: leads.iter().map(|&(t, l)| lead.look(t, l)).collect(),
@@ -3438,6 +3439,7 @@ pub(crate) fn present(
     let mut clock = p.clock.take();
     let mut stamp = None;
     let mut fill_stamps = Vec::new();
+    let mut match_stamp = None;
     // (Made here, its programs read from the disk or compiled, by a vendor's code or ours: the title's watchdog
     // waits for it. MVFG's took a minute on a player's slow disk, and the title was ended.)
     let making = feature
@@ -3495,15 +3497,17 @@ pub(crate) fn present(
                 let depth = (deep, crate::mvfg::read_format(DXGI_FORMAT(describe(deep).1.2)));
                 kept = betweens::keep(host, list, plate, (&pictures.kept, crate::mvfg::read_format(format)), depth, size, inputs.depth_inverted, *for_good);
                 list.ResourceBarrier(&[transition(deep, pixel, INPUT_REST), transition(&plate.color, target, pixel), transition(&plate.depth, target, pixel)]);
-                if let Some(views) = views.as_ref().filter(|views| kept && !views.seen.is_empty()) {
-                    list.ResourceBarrier(&[transition(&plate.gains, pixel, target)]);
-                    betweens::gains(host, list, &plate.gains, (&pictures.kept, crate::mvfg::read_format(format)), &plate.depth, &views.from_own());
-                    list.ResourceBarrier(&[transition(&plate.gains, target, pixel)]);
-                }
                 if let Some(clock) = &clock {
                     clock.end(list, fill_stamp);
                 }
                 fill_stamps.push(fill_stamp);
+                if let Some(views) = views.as_ref().filter(|views| kept && !views.seen.is_empty()) {
+                    match_stamp = clock.as_mut().and_then(|clock| clock.start(list));
+                    betweens::gains(host, list, plate, (&pictures.kept, crate::mvfg::read_format(format)), views.from_own());
+                    if let Some(clock) = &clock {
+                        clock.end(list, match_stamp);
+                    }
+                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, after_copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             if let Some(feature) = &feature {
@@ -3703,6 +3707,7 @@ pub(crate) fn present(
         for stamp in fill_stamps {
             clock.sent(stamp, What::Filled, &p.makes.fence, p.makes.sent);
         }
+        clock.sent(match_stamp, What::Matched, &p.makes.fence, p.makes.sent);
     }
     // (The frames kept that it looks in.)
     p.makes.retire(Box::new(views.clone()));
@@ -3930,8 +3935,9 @@ fn shown_pacing(clock: &mut Clock) {
     let (making, waited, own_waited) = (mean(taken.making), mean(taken.waited), mean(taken.waited_later));
     if taken.filling.2 != 0 {
         tracing::info!(
-            "turning: keeping frames and filling from them took {:.2} ms of the card a frame of the title's, of {:.1} ms for generating",
+            "turning: keeping frames and filling from them took {:.2} ms of the card a frame of the title's and {:.2} for their light, of {:.1} ms for generating",
             taken.filling.0 / f64::from(taken.making.2.max(1)),
+            taken.matching.0 / f64::from(taken.making.2.max(1)),
             making.0
         );
     }

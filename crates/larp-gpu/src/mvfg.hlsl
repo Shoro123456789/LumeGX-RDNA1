@@ -499,10 +499,14 @@ groupshared float seen_[SIZES];
             keys[whole_way(c)] = asuint(cam[c / 4u][c % 4u]);
         // Do the camera's matrices say what the title's own motion vectors say, over most of the picture?
         uint seen = 0u, same = 0u, fit = 0u, away = 0u;
+        // (How much of B and of A is right before the camera, nearer than half the way to the player.)
+        const float right_before = camAt[0].x > 0.0 && camAt[0].x < 4.0 ? 0.45 * camAt[0].x : 0.0;
+        int close = 0;
         for (uint i = 0u; i < 144u && (flags & F_CAMERA) != 0u; ++i)
         {
             const int2 q = int2((float2(i % 16u, i / 16u) + 0.5) / float2(16.0, 9.0) * float2(rsz));
             const float2 u = float2(q) + 0.5 - jit, own = mB(q);
+            close += (meters(rzB(q)) < right_before ? 1 : 0) - (meters(rzA(int2((float2(i % 16u, i / 16u) + 0.5) / float2(16.0, 9.0) * float2(rszA)))) < right_before ? 1 : 0);
             const float3 at = by_camera(cam, u, rzB(q), rsz, rsz);
             const float2 to = at.xy, said = to - u;
             // (Not what was outside the frame, in a hard turn most of it: titles write anything there.)
@@ -529,7 +533,10 @@ groupshared float seen_[SIZES];
         // (2: the two frames show next to nothing in common.)
         // (Of a turn as wide as the picture only the player is in both, which is nothing in common: rings of dots. And where a
         // sharp turn has neither the vectors nor the depth to go by, B as it is rather than pieces.)
-        const bool apart = seen < 6u || turn > 0.8 * float(rsz.x) && away < 6u;
+        // (And where the camera went through a leaf: that is before a good part of one frame and in no other, and the pictures
+        // between were shreds of both, the player's too.)
+        const bool brushed = abs(close) >= 9 && turn > 0.02 * float(rsz.x);
+        const bool apart = brushed || seen < 6u || turn > 0.8 * float(rsz.x) && away < 6u;
         const uint told = (flags & F_CAMERA) != 0u && apart ? 2u : same * 2u > seen ? 1u : lost ? 3u : (flags & F_CAMERA) != 0u && sharp ? 2u : 0u;
         keys[rsz.x * rsz.y] = told;
         keys[told_before()] = keys[told_now()];

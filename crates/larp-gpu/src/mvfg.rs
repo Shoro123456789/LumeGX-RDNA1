@@ -1053,7 +1053,7 @@ impl Context {
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: self.render[0].max(1) * self.render[1].max(1), ..Default::default() } },
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: self.render[0].max(1) * self.render[1].max(1) + keys_more(self.render, self.size), ..Default::default() } },
             };
             // SAFETY: a live buffer and a slot of our heap.
             unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
