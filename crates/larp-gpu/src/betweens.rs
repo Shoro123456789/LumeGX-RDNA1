@@ -278,6 +278,9 @@ const SEEN: f64 = 2e-4;
 /// drawn out too far.
 pub(crate) const LATE: Duration = Duration::from_millis(2);
 const MOST_LATE: f64 = 0.07;
+/// The same where what is past its side comes from the frames kept, and how far on the way to the next it may then go.
+const MOST_LATE_FILLED: f64 = 0.14;
+const ON_THE_WAY: [f64; 2] = [0.5, 0.85];
 /// The beat goes on for so long after the camera stands.
 const GOES_ON: Duration = Duration::from_millis(150);
 
@@ -304,16 +307,18 @@ pub(crate) struct Stands {
 
 impl Stands {
     /// By how much it is turned on where there is no beat and it comes to be shown only `now`: `None`, not to be seen. No
-    /// farther than halfway to the one coming, which is not shown sooner for it.
+    /// farther than halfway to the one coming, which is not shown sooner for it; or most of the way, where the frames kept have
+    /// what its side lacks.
     pub(crate) fn late(&self, now: Instant, coming: Option<(Instant, [f64; 2])>) -> Option<[f64; 2]> {
         let (at, look) = coming?;
         let long = at.saturating_duration_since(self.at).as_secs_f64();
         if long < 1e-3 {
             return None;
         }
-        let share = (now.saturating_duration_since(self.at).as_secs_f64() / long).min(0.5);
+        let fills = crate::seen::fills();
+        let share = (now.saturating_duration_since(self.at).as_secs_f64() / long).min(ON_THE_WAY[usize::from(fills)]);
         let by = [0, 1].map(|i| (look[i] - self.look[i]) * share);
-        (by[0].hypot(by[1]) > SEEN && by[0].hypot(by[1]) < MOST_LATE).then_some(by)
+        (by[0].hypot(by[1]) > SEEN && by[0].hypot(by[1]) < if fills { MOST_LATE_FILLED } else { MOST_LATE }).then_some(by)
     }
 
     /// By how much it is turned on `now`, on the way to the one coming.
@@ -322,6 +327,51 @@ impl Stands {
         let long = at.saturating_duration_since(self.at).as_secs_f64();
         let share = if long < 1e-4 { 0.0 } else { (now.saturating_duration_since(self.at).as_secs_f64() / long).clamp(0.0, 1.0) };
         [0, 1].map(|i| (look[i] - self.look[i]) * share)
+    }
+}
+
+/// Over a gap in a turn, where no picture is there in time and there is no beat: the last one is shown again, turned on as the
+/// camera went, once at half a step of the pictures' and once more at most of one. So the camera does not stand and then leap.
+/// Never as far as the picture that comes, which would go back then, nor farther than the hand has gone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gap {
+    /// When the last picture was due, and by how much it was turned on as it was shown.
+    pub(crate) at: Instant,
+    pub(crate) by: [f64; 2],
+    /// How the camera turned from the picture before to it, over the time between two of them.
+    pub(crate) went: [f64; 2],
+    pub(crate) step: Duration,
+    /// How often it was shown again.
+    pub(crate) again: usize,
+}
+
+impl Gap {
+    /// When, in steps, and how far of one.
+    const TIMES: [(f64, f64); 2] = [(1.45, 0.5), (2.2, 0.85)];
+    /// Slower than this a step (radians) nobody sees it stand; faster it is a flick, and nothing is known of its end.
+    const LEAST: f64 = 0.002;
+    const MOST: f64 = 0.14;
+
+    /// `hand`: by how much the picture lacks what the hand has done by now. `coming`: when the next one is thought to come.
+    pub(crate) fn next(&self, now: Instant, hand: [f64; 2], coming: Option<Instant>) -> Do {
+        let Some(&(when, share)) = Self::TIMES.get(self.again) else { return Do::Rest };
+        let far = self.went[0].hypot(self.went[1]);
+        if !(Self::LEAST..Self::MOST).contains(&far) {
+            return Do::Rest;
+        }
+        let when = self.at + self.step.mul_f64(when);
+        if when > now {
+            return Do::Wait(when - now);
+        }
+        if coming.is_some_and(|at| at > now && at < now + room()) {
+            return Do::Rest;
+        }
+        // (Each way as far as the hand went that way, and no farther back than it is.)
+        let by = [0, 1].map(|i| {
+            let to = self.went[i] * share;
+            if to * hand[i] <= 0.0 { self.by[i] } else { let to = to.abs().min(hand[i].abs()) * to.signum(); if to.abs() > self.by[i].abs() || to * self.by[i] < 0.0 { to } else { self.by[i] } }
+        });
+        if (by[0] - self.by[0]).hypot(by[1] - self.by[1]) < 5.0 * SEEN { Do::Rest } else { Do::Show(by) }
     }
 }
 
@@ -372,6 +422,8 @@ pub(crate) static TURNED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BUSY: AtomicU64 = AtomicU64::new(0);
 /// Those shown late that were turned on for it.
 pub(crate) static IN_TIME: AtomicU64 = AtomicU64::new(0);
+/// Those shown again over a gap.
+pub(crate) static OVER_GAPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CALLED_US: AtomicU64 = AtomicU64::new(0);
 
 /// A line in the log every 15 s with some.
@@ -383,13 +435,13 @@ pub(crate) fn say(step: Duration) {
         return;
     }
     *at = Some(now);
-    let [between, turned, busy, us, in_time] = [&BETWEEN, &TURNED, &BUSY, &CALLED_US, &IN_TIME].map(|v| v.swap(0, Relaxed));
-    if between + turned + in_time == 0 {
+    let [between, turned, busy, us, in_time, gaps] = [&BETWEEN, &TURNED, &BUSY, &CALLED_US, &IN_TIME, &OVER_GAPS].map(|v| v.swap(0, Relaxed));
+    if between + turned + in_time + gaps == 0 {
         return;
     }
     tracing::info!(
         "turning: {between} pictures shown between MVFG's and {turned} of MVFG's turned to the beat in the last 15 s, a beat {:.1} ms; {busy} beats \
-         left out as the card was behind; Present calls between {:.2} ms each; without a beat {in_time} shown late and turned on for it",
+         left out as the card was behind; Present calls between {:.2} ms each; without a beat {in_time} shown late and turned on for it, {gaps} shown again over a gap",
         step.as_secs_f64() * 1e3,
         us as f64 / 1e3 / between.max(1) as f64
     );
@@ -1295,7 +1347,7 @@ mod tests {
         assert!(out.iter().enumerate().all(|(k, o)| (o.0 - k as f64 / 60.0).abs() < 1.2e-4));
     }
 
-    /// A picture shown late looks where the camera is by then, but never past halfway to the next.
+    /// A picture shown late looks where the camera is by then, but never where the next one does.
     #[test]
     fn a_late_picture_is_turned_on_for_it() {
         let at = Instant::now();
@@ -1303,10 +1355,37 @@ mod tests {
         let stands = Stands { look: [0.1, 0.0], at, shown: None };
         let coming = Some((at + ms(16), [0.14, 0.0]));
         let by = |late| stands.late(at + ms(late), coming).map_or(0.0, |by| by[0]);
-        assert!((by(4) - 0.01).abs() < 1e-9 && (by(12) - 0.02).abs() < 1e-9, "{} {}", by(4), by(12));
+        assert!((by(4) - 0.01).abs() < 1e-9 && (by(12) - 0.03).abs() < 1e-9 && (by(20) - 0.034).abs() < 1e-9, "{} {}", by(4), by(12));
         assert_eq!(stands.late(at + ms(4), None), None);
         assert_eq!(stands.late(at + ms(4), Some((at + ms(16), [0.1, 0.0]))), None);
         assert_eq!(stands.late(at + ms(4), Some((at + ms(16), [2.0, 0.0]))), None);
+    }
+
+    /// Over a gap the camera goes on, slower, and neither past the picture that comes nor past the hand; without a gap, a turn or
+    /// the hand nothing is shown again.
+    #[test]
+    fn over_a_gap_the_camera_goes_on() {
+        let (at, ms) = (Instant::now(), |v: f64| Duration::from_secs_f64(v / 1e3));
+        let mut gap = Gap { at, by: [0.0; 2], went: [0.04, -0.01], step: ms(16.0), again: 0 };
+        let hand = [0.2, -0.1];
+        assert!(matches!(gap.next(at + ms(16.0), hand, None), Do::Wait(_)));
+        let mut last = 0.0;
+        for t in [24.0, 36.0] {
+            let Do::Show(by) = gap.next(at + ms(t), hand, None) else { panic!("{t}") };
+            assert!(by[0] > last && by[0] < 0.04 && by[1] <= 0.0 && by[1] > -0.01, "{by:?}");
+            last = by[0];
+            (gap.by, gap.again) = (by, gap.again + 1);
+        }
+        assert_eq!(gap.next(at + ms(90.0), hand, None), Do::Rest);
+        // The hand has stopped, or turned back; or the next one is about to come; or it hardly turned.
+        let gap = Gap { at, by: [0.0; 2], went: [0.04, 0.0], step: ms(16.0), again: 0 };
+        assert_eq!(gap.next(at + ms(24.0), [0.0; 2], None), Do::Rest);
+        assert_eq!(gap.next(at + ms(24.0), [-0.1, 0.0], None), Do::Rest);
+        assert_eq!(gap.next(at + ms(24.0), [0.005, 0.0], None), Do::Show([0.005, 0.0]));
+        assert_eq!(gap.next(at + ms(24.0), hand, Some(at + ms(24.5))), Do::Rest);
+        assert_eq!(Gap { went: [0.001, 0.0], ..gap }.next(at + ms(24.0), hand, None), Do::Rest);
+        // (Turned on already as it was shown: never back.)
+        assert_eq!(Gap { by: [0.03, 0.0], ..gap }.next(at + ms(24.0), hand, None), Do::Rest);
     }
 
     /// Nothing known of the next picture: the one that stands is shown once more at the most, and never turned back.

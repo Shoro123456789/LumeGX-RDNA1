@@ -1848,6 +1848,10 @@ struct Presenting {
     how: How,
     stay: Option<Stay>,
     beat: betweens::Beat,
+    /// When the last of MVFG's pictures shown was due, and where it looks.
+    looked: Option<(Instant, [f64; 2])>,
+    /// Where the one that stays may have to be shown again without a beat.
+    gap: Option<betweens::Gap>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -2060,6 +2064,8 @@ impl Presenting {
             how: How::Clock,
             stay: None,
             beat: Default::default(),
+            looked: None,
+            gap: None,
         })
     }
 
@@ -2082,8 +2088,29 @@ impl Presenting {
     /// its Present call took.
     fn show(&mut self, host: &Host, due: &Due<Source>) -> Duration {
         self.leave();
-        let turn = self.with_the_hand(host, due);
+        let by = self.with_the_hand(host, due);
+        let turn = by.and_then(|(k, by)| self.turned(due, k, by));
+        let turned = turn.is_some();
         let took = self.put(host, due, turn);
+        // (It stays where it may have to be shown again: its textures are not given back until the next is there.)
+        let (at, before) = (self.line.timed.unwrap_or_else(Instant::now), self.looked.take());
+        if betweens::wanted()
+            && let Some(k) = self.turns(host, due)
+            && let Some(look) = due.of.views.as_ref().and_then(|v| v.looks.get(k)).copied()
+        {
+            self.looked = Some((at, look));
+            if let (Some((then, was)), Some(step)) = (before, self.apart())
+                && let long = at.saturating_duration_since(then)
+                && long > step / 3
+                && long < 4 * step
+            {
+                let part = step.as_secs_f64() / long.as_secs_f64();
+                let by = by.filter(|_| turned).map_or([0.0; 2], |by| by.1);
+                self.gap = Some(betweens::Gap { at, by, went: [0, 1].map(|i| (look[i] - was[i]) * part), step, again: 0 });
+                self.stay = Some(Stay { due: due.clone(), k, stands: betweens::Stands { look, at, shown: Some(by) } });
+                return took;
+            }
+        }
         if due.last
             && let Some(own) = presentqueue::own()
         {
@@ -2093,7 +2120,7 @@ impl Presenting {
     }
 
     /// How the picture is turned on to where the mouse has the camera now ([`crate::smallturns`]).
-    fn with_the_hand(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turned)> {
+    fn with_the_hand(&self, host: &Host, due: &Due<Source>) -> Option<(usize, [f64; 2])> {
         let part = crate::smallturns::part();
         if part <= 0.0 {
             return self.in_time(host, due);
@@ -2103,12 +2130,12 @@ impl Presenting {
         if by[0].hypot(by[1]) < 1e-4 {
             return None;
         }
-        Some((due.of.pictures.depths[k].clone(), due.of.views.as_ref()?.turn(k, by, self.window.0)?))
+        Some((k, by))
     }
 
     /// How a picture that is shown late, as the card or the call before held it, is turned on: to where the camera is by now
     /// on its way to the next one. Else a turn stands and then leaps. (Also where the card has no room for pictures between.)
-    fn in_time(&self, host: &Host, due: &Due<Source>) -> Option<(ID3D12Resource, betweens::Turned)> {
+    fn in_time(&self, host: &Host, due: &Due<Source>) -> Option<(usize, [f64; 2])> {
         if !betweens::wanted() {
             return None;
         }
@@ -2122,7 +2149,48 @@ impl Presenting {
         let by = betweens::Stands { look: *views.looks.get(k)?, at, shown: None }.late(now, coming)?;
         betweens::IN_TIME.fetch_add(1, Relaxed);
         betweens::say(self.line.interval());
-        Some((due.of.pictures.depths[k].clone(), views.turn(k, by, self.window.0)?))
+        Some((k, by))
+    }
+
+    /// Picture `k` of its frame turned on by `by`, for [`Presenting::put`].
+    fn turned(&self, due: &Due<Source>, k: usize, by: [f64; 2]) -> Option<(ID3D12Resource, betweens::Turned)> {
+        Some((due.of.pictures.depths[k].clone(), due.of.views.as_ref()?.turn(k, by, self.window.0)?))
+    }
+
+    /// The time between two of MVFG's pictures, by what is asked of it.
+    fn apart(&self) -> Option<Duration> {
+        Some(match rate_of(Generator::Mvfg)? {
+            Rate::Target(n) => Duration::from_secs_f64(1.0 / f64::from(n.max(1))),
+            Rate::Tenths(n) => self.line.interval().mul_f64(10.0 / f64::from(n.max(1))),
+        })
+    }
+
+    /// Shows the picture that stays once more, where the next one is not there in time and the camera turns
+    /// ([`betweens::Gap`]): how long until it is to be looked at again.
+    fn over_a_gap(&mut self, host: &Host) -> Option<Duration> {
+        let (gap, stay) = (self.gap?, self.stay.as_ref()?);
+        let hand = stay.due.of.views.as_ref()?.lacks.get(stay.k)?.now();
+        let coming = self.line.coming().map(|(at, ..)| at);
+        match gap.next(Instant::now(), hand, coming) {
+            betweens::Do::Wait(time) => Some(time),
+            betweens::Do::Rest => {
+                self.gap = None;
+                None
+            }
+            betweens::Do::Show(by) => {
+                let (due, k) = (Due { last: false, ..stay.due.clone() }, stay.k);
+                let turn = self.turned(&due, k, by);
+                if turn.is_none() {
+                    self.gap = None;
+                    return None;
+                }
+                self.put(host, &due, turn);
+                betweens::OVER_GAPS.fetch_add(1, Relaxed);
+                betweens::say(self.line.interval());
+                self.gap = Some(betweens::Gap { by, again: gap.again + 1, ..gap });
+                Some(Duration::from_micros(300))
+            }
+        }
     }
 
     /// By how much picture `k` is to be turned on for that.
@@ -2154,6 +2222,7 @@ impl Presenting {
 
     /// The picture that stayed for those between goes: its frame's are given back, if it was the last.
     fn leave(&mut self) {
+        self.gap = None;
         if let Some(stay) = self.stay.take()
             && stay.due.last
             && let Some(own) = presentqueue::own()
@@ -2468,8 +2537,8 @@ impl Presenting {
                 Next::Show(due) => {
                     self.show(host, &due);
                 }
-                Next::In(time) => return Some(time),
-                Next::Idle => return None,
+                Next::In(time) => return Some(self.over_a_gap(host).map_or(time, |gap| gap.min(time))),
+                Next::Idle => return self.over_a_gap(host),
             }
         }
     }
