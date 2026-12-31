@@ -119,20 +119,24 @@ pub(crate) fn sent(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, be
     if !FIRST.swap(false, Relaxed) || !wanted() {
         return;
     }
+    let looked = crate::inputage::looked();
     // SAFETY: a plain query.
     if unsafe { fence.GetCompletedValue() } >= before {
+        crate::inputage::began(looked, crate::inputage::now());
         LINE.store(0, Relaxed);
         return;
     }
-    type Item = (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64, u64);
+    type Item = (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64, u64, u64);
     static TO: OnceLock<Option<Mutex<Sender<Item>>>> = OnceLock::new();
     let to = TO.get_or_init(|| {
         let (to, from) = channel::<Item>();
         let watch = move || {
-            for (fence, before, at) in from {
+            for (fence, before, at, looked) in from {
                 // SAFETY: the clock's fence, which lives as long as the host; no event: the call returns when it is reached.
                 if unsafe { fence.SetEventOnCompletion(before, windows::Win32::Foundation::HANDLE::default()) }.is_ok() {
-                    LINE.store(crate::inputage::now().saturating_sub(at), Relaxed);
+                    let now = crate::inputage::now();
+                    LINE.store(now.saturating_sub(at), Relaxed);
+                    crate::inputage::began(looked, now);
                 }
             }
         };
@@ -145,7 +149,7 @@ pub(crate) fn sent(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, be
         }
     });
     if let Some(to) = to {
-        let _ = to.lock().unwrap_or_else(PoisonError::into_inner).send((fence.clone(), before, crate::inputage::now()));
+        let _ = to.lock().unwrap_or_else(PoisonError::into_inner).send((fence.clone(), before, crate::inputage::now(), looked));
     }
 }
 
