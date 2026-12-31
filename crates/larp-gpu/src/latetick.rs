@@ -10,7 +10,7 @@
 //! - how long the card had nothing to do ([`idle`]).
 //!
 //! The first two are time the frame could have begun later by; the third says one began too late. The next ticks then
-//! begin at the pace the card itself keeps, moved by a small part of what is left over a reserve ([`Hold`]), before the
+//! begin at the pace the card itself keeps, moved by half of what is left over a reserve ([`Hold`]), before the
 //! title reads its input. Where the processor bounds the frames the card stands idle, and nothing is held.
 //!
 //! [`Hold`] is pure: no clock is read and nothing sleeps in it.
@@ -160,6 +160,9 @@ const LEARN: u32 = 12;
 /// The reserve goes by so many frames, the last ones.
 const LAST: usize = 24;
 
+/// So many ticks have begun by the time the submit thread is done with a frame: what they were moved by is still to show.
+const ON_THE_WAY: usize = 3;
+
 /// When the game's ticks begin. All in microseconds.
 #[derive(Default)]
 struct Hold {
@@ -173,8 +176,10 @@ struct Hold {
     spare: f64,
     off: VecDeque<f64>,
     seen: u32,
-    /// The next tick's step goes on by this much more.
+    /// The next tick's step goes on by this much more, and by how much the last ones' did: of those [`ON_THE_WAY`] no frame has
+    /// told yet.
     by: f64,
+    did: VecDeque<f64>,
     /// For the log: since when, frames, and what they summed to.
     since: f64,
     sums: [f64; 5],
@@ -200,7 +205,7 @@ impl Hold {
         // (A lone frame that took twice as long says little of the next.)
         let (own, share) = if self.seen > 4 { (own.clamp(0.6 * self.each, 1.5 * self.each), 0.2) } else { (own, 0.3) };
         self.each += (own - self.each) * share;
-        self.spare += (spare - self.spare) * 0.3;
+        self.spare += (spare - self.spare) * 0.5;
         if self.off.len() == LAST {
             self.off.pop_front();
         }
@@ -211,8 +216,10 @@ impl Hold {
         off.sort_by(f64::total_cmp);
         let low = -off[(off.len() - 1) / 20];
         let reserve = (0.06 * self.each + low).max(4_000.0).min(0.4 * self.each.max(7_500.0));
-        let over = self.spare - reserve;
-        self.by = if over > 0.0 { (0.15 * over).min(0.08 * self.each) } else { (0.3 * over).max(-0.35 * self.each) };
+        // (Less what the ticks since were moved by. Without that a step had to be a small one, or the same time was taken off again
+        // and again until the card stood; and where the scene goes on changing, small steps never got there.)
+        let over = self.spare - self.did.iter().sum::<f64>() - reserve;
+        self.by = if over > 0.0 { (0.5 * over).min(0.09 * self.each) } else { (0.3 * over).max(-0.35 * self.each) };
         for (sum, of) in self.sums.iter_mut().zip([1.0, 0.0, line, idle, long]) {
             *sum += of;
         }
@@ -224,6 +231,10 @@ impl Hold {
         let known = self.seen >= LEARN && now - self.tick < GONE;
         let held = if known { (due - now).clamp(0.0, 1.3 * self.each) } else { 0.0 };
         self.tick = now + held;
+        if self.did.len() == ON_THE_WAY {
+            self.did.pop_front();
+        }
+        self.did.push_back(if held > 0.0 { self.by } else { 0.0 });
         self.sums[1] += held;
         held
     }
