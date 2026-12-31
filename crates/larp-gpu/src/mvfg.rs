@@ -205,10 +205,10 @@ fn packed(m: &[[f32; 4]; 4]) -> Packed {
 
 type M4 = [[f64; 4]; 4];
 const ONE: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-fn mul(a: &M4, b: &M4) -> M4 {
+pub(crate) fn mul(a: &M4, b: &M4) -> M4 {
     [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
 }
-fn inverse(m: &M4) -> Option<M4> {
+pub(crate) fn inverse(m: &M4) -> Option<M4> {
     let mut a = *m;
     let mut out = ONE;
     for i in 0..4 {
@@ -237,6 +237,10 @@ fn inverse(m: &M4) -> Option<M4> {
 /// there, turning evenly about what it turns about. None: it has no such way.
 #[derive(Clone, Copy)]
 struct Way(M4);
+/// From the clip space of the camera at `t` of the way between two frames to that of the later, of the way from the earlier one's.
+pub(crate) fn to_its_end(way: &[[f32; 4]; 4], t: f64) -> Option<M4> {
+    Some(Way::new(way)?.at((1.0 - t) as f32, &[[0.0; 4]; 4]))
+}
 /// How often [`Way`] takes the root of a matrix before what is left is as good as straight.
 const ROOTS: i32 = 14;
 impl Way {

@@ -14,7 +14,7 @@
 //! frame of it. And not with the interface drawn into the picture, which would turn too.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
@@ -162,6 +162,15 @@ pub(crate) struct Views {
     pub(crate) from_clip: M4,
     pub(crate) planes: [f32; 2],
     pub(crate) depth_inverted: bool,
+    /// From each picture's clip space to that of the title's frame after it, and from there to the frames kept.
+    pub(crate) ends: Vec<Option<M4>>,
+    pub(crate) seen: Vec<(Arc<crate::seen::Plate>, M4)>,
+}
+
+/// A picture turned on, and the frames kept with the way there from it.
+pub(crate) struct Turned {
+    turn: Turn,
+    seen: Vec<(Arc<crate::seen::Plate>, [[f32; 4]; 4])>,
 }
 
 /// What the shader is told.
@@ -176,28 +185,37 @@ pub(crate) struct Turn {
     lens: [f32; 4],
     size: [f32; 2],
     depth_inverted: u32,
-    none: u32,
+    /// How many frames kept there are to look in.
+    seen: u32,
 }
 const CONSTANTS: u32 = 24;
 const _: () = assert!(size_of::<Turn>() == CONSTANTS as usize * 4);
 
 impl Views {
     /// Picture `k` of `size` turned on by `by`.
-    pub(crate) fn turn(&self, k: usize, by: [f64; 2], size: [u32; 2]) -> Option<Turn> {
+    pub(crate) fn turn(&self, k: usize, by: [f64; 2], size: [u32; 2]) -> Option<Turned> {
         let look = self.looks.get(k)?;
         let up = look[1].clamp(-1.5, 1.5);
         let m = crate::latecam::turn(by, [0.0, up.cos(), -up.sin()], self.around, &self.to_clip, &self.from_clip);
         let column = |c: usize| [0, 1, 2, 3].map(|r| m[r][c] as f32);
         let far = self.around.iter().map(|v| v * v).sum::<f64>().sqrt();
         let [x, y, z] = self.around.map(|v| v as f32);
-        Some(Turn {
+        let back = self.ends.get(k).copied().flatten().and_then(|end| Some(crate::mvfg::mul(&crate::mvfg::inverse(&m)?, &end)));
+        let seen: Vec<_> = back.map_or_else(Vec::new, |back| {
+            self.seen.iter().take(crate::seen::KEPT).map(|(plate, way)| {
+                let m = crate::mvfg::mul(&back, way);
+                (plate.clone(), [0, 1, 2, 3].map(|c| [0, 1, 2, 3].map(|r| m[r][c] as f32)))
+            }).collect()
+        });
+        let turn = Turn {
             to: [column(0), column(1), column(3)],
             around: [x, y, z, (0.35 * far).clamp(0.8, 2.5) as f32],
             lens: [(1.0 / self.to_clip[0][0]) as f32, (1.0 / self.to_clip[1][1]) as f32, self.planes[0], self.planes[1]],
             size: size.map(|s| s as f32),
             depth_inverted: self.depth_inverted.into(),
-            none: 0,
-        })
+            seen: seen.len() as u32,
+        };
+        Some(Turned { turn, seen })
     }
 }
 
@@ -335,10 +353,17 @@ cbuffer Constants : register(b0)
     float4 lens;
     float2 size;
     uint inverted;
-    uint none;
+    uint seen;
+};
+// Of the frames kept, how a place of the picture turned on goes to each: what of x, y, z and w.
+cbuffer Seen : register(b1)
+{
+    float4 to_seen[8][4];
 };
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> depths : register(t1); // 1 at the near plane, 0 far away, the nearest about each place
+Texture2D<float4> seen_color[8] : register(t2);
+Texture2D<float4> seen_depth[8] : register(t10);
 SamplerState linearClamp : register(s0);
 
 float4 corner(uint id : SV_VertexID) : SV_Position
@@ -371,7 +396,7 @@ float2 way(float2 u, float rz)
     return (now - u) * smoothstep(around.w, 1.6 * around.w, length(off));
 }
 // What stands as the camera turns, the player, had something behind it that comes into view on one side now, and no picture has
-// it. Shown there as it was, the traffic lights beside the player stood there twice, in a strip as wide as the turn that
+// it. Most of it was seen a moment ago (`seen_there`). For the rest: shown there as it was, the traffic lights beside the player stood there twice, in a strip as wide as the turn that
 // flickered with it. So what is beside the player is drawn out over that strip: the part of its way that a place goes, 0 where it
 // stands itself. Over little more than the strip: drawn out over twice its width, by every line's own distance from the
 // outline, the windows beside the player waved along their hair and shoulders. All beyond it goes the whole way, and is straight.
@@ -426,70 +451,124 @@ float4 sharp(float2 u)
     sum += picture.SampleLevel(linearClamp, float2(b.x, d.y), 0.0) * (w12.x * w3.y);
     return max(sum / (w12.x * (w0.y + w12.y + w3.y) + w12.y * (w0.x + w3.x)), 0.0);
 }
+// What was seen at `u` of the picture turned on, `rz` deep as what is beside it, in one of the frames kept: the nearest in which
+// nothing stood before it.
+bool seen_there(float2 u, float rz, out float4 there)
+{
+    there = float4(0.0, 0.0, 0.0, 0.0);
+    bool found = false;
+    const float4 p = float4(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0, inverted != 0u ? rz : 1.0 - rz, 1.0);
+    [unroll] for (uint i = 0; i < 8; ++i)
+        [branch] if (!found && i < seen)
+        {
+            const float4 c = float4(dot(p, to_seen[i][0]), dot(p, to_seen[i][1]), dot(p, to_seen[i][2]), dot(p, to_seen[i][3]));
+            const float2 q = float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+            [branch] if (c.w > 1e-4 && all(q > 0.002) && all(q < 0.998))
+            {
+                uint w, h;
+                seen_depth[i].GetDimensions(w, h);
+                const float z = c.z / c.w, d = seen_depth[i].Load(int3(q * float2(w, h), 0)).x;
+                const float is = min(meters(d), 1e4), should = min(meters(inverted != 0u ? z : 1.0 - z), 1e4);
+                const float3 off = (float3((q * 2.0 - 1.0) * float2(1.0, -1.0) * lens.xy * is, -is) - around.xyz) * float3(1.0, 0.6, 1.0);
+                if (is > 0.6 * should && length(off) > 1.6 * around.w)
+                {
+                    there = seen_color[i].SampleLevel(linearClamp, q, 0.0);
+                    found = true;
+                }
+            }
+        }
+    return found;
+}
 float4 turned(float4 pos : SV_Position) : SV_Target
 {
     const float2 u = pos.xy / size;
-    const float part = beside(u);
-    if (part <= 0.0)
+    const float2 g = way(u, 0.0);
+    const float far = length(g * size);
+    if (far >= 0.5 && stands(u, far))
         return picture.Load(int3(pos.xy, 0));
     // Which place of the picture comes here: sought from what is here now, and from what is far away.
-    float2 a = u, b = u - part * way(u, 0.0);
-    float2 ga = part * way(a, depth_at(a)), gb = part * way(b, depth_at(b));
+    float2 a = u, b = u - g;
+    float2 ga = way(a, depth_at(a)), gb = way(b, depth_at(b));
     [unroll] for (int i = 0; i < 2; ++i)
     {
         a = u - ga;
         b = u - gb;
-        ga = part * way(a, depth_at(a));
-        gb = part * way(b, depth_at(b));
+        ga = way(a, depth_at(a));
+        gb = way(b, depth_at(b));
     }
     const float2 ea = (a + ga - u) * size, eb = (b + gb - u) * size;
     const bool is_a = length(ea) < 1.0 + 0.15 * length(ga * size), is_b = length(eb) < 1.0 + 0.15 * length(gb * size);
-    // The nearer of two. Neither: it was behind something, and what is beside that stays there.
+    // The nearer of two.
     float2 from = u;
     if (is_a && (!is_b || depth_at(a) >= depth_at(b)))
         from = a;
     else if (is_b)
         from = b;
+    else if (far >= 0.5)
+    {
+        // Neither: it was behind the player. From what was seen before; else drawn out from beside it.
+        float4 there;
+        if (seen_there(u, depth_at(u), there))
+            return there;
+        from = u - beside(u) * g;
+    }
     // At the edges what there is goes out to them, less and less.
     float2 by = u - from;
     by *= saturate((by > 0.0 ? u : 1.0 - u) / (4.0 * max(abs(by), 1e-6)));
     if (all(abs(by * size) < 0.02))
         return picture.Load(int3(pos.xy, 0));
-    // In the strip: soft, as something out of focus, of what is beside it on some lines above and below too, but never of the player.
-    [branch] if (part < 0.995)
-    {
-        const float2 g = way(u, 0.0), px = g * size;
-        const float far = length(px), soft = saturate(4.0 * (1.0 - part));
-        const float2 across = float2(-px.y, px.x) / max(far, 1.0) / size;
-        float4 sum = sharp(u - by);
-        float all_ = 1.0;
-        [loop] for (int i = -4; i <= 4; ++i)
-            [loop] for (int k = 0; k < 2; ++k)
-            {
-                const float2 q = u - by + (across * i * 0.12 * far + g * (0.1 + 0.25 * k)) * soft;
-                if (all(q > 0.0) && all(q < 1.0) && !stands(q, far) && !stands(q - g * 0.05, far))
-                {
-                    const float share = soft * (1.0 - abs(i) / 5.0);
-                    sum += share * picture.SampleLevel(linearClamp, q, 0.0);
-                    all_ += share;
-                }
-            }
-        return sum / all_;
-    }
     return sharp(u - by);
+}
+// To keep a frame (`crate::seen`): its colours, half as large, and its depth, the nearest about each place.
+float4 keep_color(float4 pos : SV_Position) : SV_Target
+{
+    return picture.SampleLevel(linearClamp, pos.xy / size, 0.0);
+}
+float keep_depth(float4 pos : SV_Position) : SV_Target
+{
+    uint w, h;
+    depths.GetDimensions(w, h);
+    const float2 each = float2(w, h) / size;
+    const int2 from = int2(floor((pos.xy - 0.5) * each)) - 1, to = int2(ceil((pos.xy + 0.5) * each));
+    float near_ = 0.0;
+    [loop] for (int y = from.y; y <= to.y; ++y)
+        [loop] for (int x = from.x; x <= to.x; ++x)
+        {
+            const float z = depths.Load(int3(clamp(int2(x, y), int2(0, 0), int2(w, h) - 1), 0)).x;
+            near_ = max(near_, inverted != 0u ? z : 1.0 - z);
+        }
+    return near_;
 }
 "#;
 
 const VIEWS: u32 = 32;
+/// The descriptors of each: the picture, its depth, and the colours and depths of the frames kept.
+const EACH: u32 = 2 + 2 * crate::seen::KEPT as u32;
+/// The bytes of the ways to those, a constant buffer's.
+const WAYS: usize = 64 * crate::seen::KEPT;
+const _: () = assert!(WAYS % 256 == 0);
+
+/// What a draw is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Draws {
+    Turned,
+    /// A frame's colours, and its depth, to be kept.
+    Color,
+    Depth,
+}
 
 struct Pass {
+    /// The ways to the frames kept, for so many draws: mapped for good.
+    _ways: ID3D12Resource,
+    ways_gpu: u64,
+    ways_cpu: usize,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<((Draws, i32), Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -506,7 +585,7 @@ impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 2,
+            NumDescriptors: EACH,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 0,
@@ -524,6 +603,11 @@ impl Pass {
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
                     Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: CONSTANTS },
                 },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
         ];
@@ -555,11 +639,35 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: 2 * VIEWS,
+                NumDescriptors: EACH * VIEWS,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            let mut ways: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: WAYS as u64 * u64::from(VIEWS),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut ways,
+            )?;
+            let ways = ways.ok_or_else(windows::core::Error::empty)?;
+            let mut mapped = std::ptr::null_mut();
+            ways.Map(0, None, Some(&mut mapped))?;
             Ok(Pass {
+                ways_gpu: ways.GetGPUVirtualAddress(),
+                ways_cpu: mapped as usize,
+                _ways: ways,
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
@@ -571,20 +679,25 @@ impl Pass {
         }
     }
 
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, draws: Draws, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == (draws, format.0)) {
             return pipeline.clone();
         }
-        let pipeline = self.make(device, format).inspect_err(|e| tracing::warn!("turning: no pictures between MVFG's: {e}")).ok();
-        made.push((format.0, pipeline.clone()));
+        let pipeline = self.make(device, draws, format).inspect_err(|e| tracing::warn!("turning: no pictures between MVFG's: {e}")).ok();
+        made.push(((draws, format.0), pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, draws: Draws, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("turned"), s!("ps_5_1"))?;
+        let ps = match draws {
+            Draws::Turned => s!("turned"),
+            Draws::Color => s!("keep_color"),
+            Draws::Depth => s!("keep_depth"),
+        };
+        let ps = crate::host::compile(SOURCE, ps, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -616,27 +729,70 @@ impl Pass {
 
 /// Whether what draws them is there for a buffer of `format`; the first call makes it.
 pub(crate) fn ready(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
-    pass(device).is_some_and(|pass| pass.pipeline(device, format).is_some())
+    pass(device).is_some_and(|pass| pass.pipeline(device, Draws::Turned, format).is_some())
 }
 
 /// Records into `list`, one of ours, the draw of `picture` turned on into all of `back`, a render target of `format`; both
-/// textures readable by pixel shaders. False: nothing was drawn.
+/// textures readable by pixel shaders, as are those of the frames kept. False: nothing was drawn.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
-    (back, format): (&ID3D12Resource, DXGI_FORMAT),
-    (picture, viewed): (&ID3D12Resource, DXGI_FORMAT),
+    back: (&ID3D12Resource, DXGI_FORMAT),
+    picture: (&ID3D12Resource, DXGI_FORMAT),
     depths: &ID3D12Resource,
-    turn: &Turn,
+    turned: &Turned,
+) -> bool {
+    draw(host, list, Draws::Turned, back, picture, (depths, DXGI_FORMAT_R16_FLOAT), turned)
+}
+
+/// The size of what is kept of a frame of `size`: its colours, and its depth.
+pub(crate) fn kept_sizes(size: [u32; 2]) -> [[u32; 2]; 2] {
+    [size.map(|s| (s / 2).max(1)), size.map(|s| (s / 4).max(1))]
+}
+
+/// Records the draws of a frame into `plate`, whose textures are for its `size` ([`kept_sizes`]) and render targets now; the
+/// frame's own readable by pixel shaders.
+pub(crate) fn keep(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    plate: &crate::seen::Plate,
+    picture: (&ID3D12Resource, DXGI_FORMAT),
+    depth: (&ID3D12Resource, DXGI_FORMAT),
+    size: [u32; 2],
+    depth_inverted: bool,
+) -> bool {
+    let of = |size: [u32; 2]| Turned {
+        turn: Turn { to: [[0.0; 4]; 3], around: [0.0; 4], lens: [0.0; 4], size: size.map(|s| s as f32), depth_inverted: depth_inverted.into(), seen: 0 },
+        seen: Vec::new(),
+    };
+    let [color, deep] = kept_sizes(size);
+    draw(host, list, Draws::Color, (&plate.color, picture.1), picture, depth, &of(color))
+        && draw(host, list, Draws::Depth, (&plate.depth, DXGI_FORMAT_R16_FLOAT), picture, depth, &of(deep))
+}
+
+fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    draws: Draws,
+    (back, format): (&ID3D12Resource, DXGI_FORMAT),
+    picture: (&ID3D12Resource, DXGI_FORMAT),
+    depths: (&ID3D12Resource, DXGI_FORMAT),
+    Turned { turn, seen }: &Turned,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, draws, format) else { return false };
     let target = host.rtv(0, Some(back), None);
-    let slot = pass.next.fetch_add(1, Relaxed) % VIEWS * 2;
+    let at = pass.next.fetch_add(1, Relaxed) % VIEWS;
+    let slot = at * EACH;
     let [width, height] = turn.size;
-    // SAFETY: an open list; two slots of our heap; live resources and objects (the pass's own live as long as the process).
+    let kept = |i: usize, color: bool| seen.get(i).map(|(plate, _)| if color { &plate.color } else { &plate.depth });
+    let mut read = vec![(Some(picture.0), picture.1), (Some(depths.0), depths.1)];
+    read.extend((0..crate::seen::KEPT).map(|i| (kept(i, true), picture.1)));
+    read.extend((0..crate::seen::KEPT).map(|i| (kept(i, false), DXGI_FORMAT_R16_FLOAT)));
+    // SAFETY: an open list; the slots of our heap and buffer for this draw; live resources and objects (the pass's own live as
+    // long as the process). No more ways than there is room for are written.
     unsafe {
-        for (at, (of, format)) in [(picture, viewed), (depths, DXGI_FORMAT_R16_FLOAT)].into_iter().enumerate() {
+        for (i, (of, format)) in read.into_iter().enumerate() {
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -645,14 +801,19 @@ pub(crate) fn record(
                     Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
                 },
             };
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at as u32) * pass.step) as usize };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
             host.device.CreateShaderResourceView(of, Some(&view), cpu);
+        }
+        let ways = (pass.ways_cpu + at as usize * WAYS) as *mut [[f32; 4]; 4];
+        for (i, (_, way)) in seen.iter().take(crate::seen::KEPT).enumerate() {
+            ways.add(i).write_unaligned(*way);
         }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         list.SetGraphicsRoot32BitConstants(1, CONSTANTS, std::ptr::from_ref(turn).cast(), 0);
+        list.SetGraphicsRootConstantBufferView(2, pass.ways_gpu + u64::from(at) * WAYS as u64);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: width, Height: height, MinDepth: 0.0, MaxDepth: 1.0 }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
@@ -791,8 +952,8 @@ mod tests {
         let to_clip: M4 = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, near, 0.0]];
         let from_clip: M4 = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / near], [0.0, 0.0, -1.0, 0.0]];
         let around = [-0.4, 0.2, -3.0];
-        let views = Views { looks: vec![[1.0, 0.3]], lacks: vec![], around, to_clip, from_clip, planes: [0.1, 1e7], depth_inverted: true };
-        let turn = views.turn(0, [0.01, 0.0], [2560, 1440]).unwrap();
+        let views = Views { looks: vec![[1.0, 0.3]], lacks: vec![], around, to_clip, from_clip, planes: [0.1, 1e7], depth_inverted: true, ends: vec![], seen: vec![] };
+        let turn = views.turn(0, [0.01, 0.0], [2560, 1440]).unwrap().turn;
         let goes = |v: [f64; 3]| {
             let clip = [sx * v[0], sy * v[1], near, -v[2]].map(|c| (c / -v[2]) as f32);
             let c = turn.to.map(|m| (0..4).map(|i| m[i] * clip[i]).sum::<f32>());
