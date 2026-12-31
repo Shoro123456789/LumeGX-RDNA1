@@ -372,8 +372,9 @@ float2 way(float2 u, float rz)
 }
 // What stands as the camera turns, the player, had something behind it that comes into view on one side now, and no picture has
 // it. Shown there as it was, the traffic lights beside the player stood there twice, in a strip as wide as the turn that
-// flickered with it. So what is beside the player stays at their side and is drawn out from there, less and less: the part of
-// its way that a place goes, 0 where it stands itself.
+// flickered with it. So what is beside the player is drawn out over that strip: the part of its way that a place goes, 0 where it
+// stands itself. Over little more than the strip: drawn out over twice its width, by every line's own distance from the
+// outline, the windows beside the player waved along their hair and shoulders. All beyond it goes the whole way, and is straight.
 bool stands(float2 u, float far)
 {
     const float rz = depth_at(u);
@@ -388,7 +389,7 @@ float beside(float2 u)
     if (stands(u, far))
         return 0.0;
     // Back along the way, so many times as far as it goes, by steps no wider than a hand.
-    const float reach = 2.0;
+    const float reach = 1.3;
     const int steps = clamp(int(ceil(reach * far / 14.0)), 2, 28);
     float free = 0.0;
     [loop] for (int i = 1; i <= steps; ++i)
@@ -454,6 +455,27 @@ float4 turned(float4 pos : SV_Position) : SV_Target
     by *= saturate((by > 0.0 ? u : 1.0 - u) / (4.0 * max(abs(by), 1e-6)));
     if (all(abs(by * size) < 0.02))
         return picture.Load(int3(pos.xy, 0));
+    // In the strip: soft, as something out of focus, of what is beside it on some lines above and below too, but never of the player.
+    [branch] if (part < 0.995)
+    {
+        const float2 g = way(u, 0.0), px = g * size;
+        const float far = length(px), soft = saturate(4.0 * (1.0 - part));
+        const float2 across = float2(-px.y, px.x) / max(far, 1.0) / size;
+        float4 sum = sharp(u - by);
+        float all_ = 1.0;
+        [loop] for (int i = -4; i <= 4; ++i)
+            [loop] for (int k = 0; k < 2; ++k)
+            {
+                const float2 q = u - by + (across * i * 0.12 * far + g * (0.1 + 0.25 * k)) * soft;
+                if (all(q > 0.0) && all(q < 1.0) && !stands(q, far) && !stands(q - g * 0.05, far))
+                {
+                    const float share = soft * (1.0 - abs(i) / 5.0);
+                    sum += share * picture.SampleLevel(linearClamp, q, 0.0);
+                    all_ += share;
+                }
+            }
+        return sum / all_;
+    }
     return sharp(u - by);
 }
 "#;

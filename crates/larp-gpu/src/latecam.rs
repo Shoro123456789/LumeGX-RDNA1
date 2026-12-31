@@ -314,7 +314,7 @@ pub(crate) fn nearer(t: f64, turn: f64, wide: f64, far: f64) -> f64 {
     let between = |a: f64, b: f64, from: f64, to: f64| a + (b - a) * ((turn - from) / (to - from)).clamp(0.0, 1.0);
     // How far from the later frame the first of them may stand, in widths of the picture.
     let even = 0.35 + 0.25 * ((far - 1.4) / 0.6).clamp(0.0, 1.0);
-    let most = if turn <= even { turn } else if turn <= even + 0.3 { between(even, 0.2, even, even + 0.3) } else { between(0.2, 0.08, even + 0.3, even + 0.6) };
+    let most = if turn <= even { turn } else if turn <= even + 0.3 { between(even, 0.2, even, even + 0.3) } else { between(0.2, 0.0, even + 0.3, even + 0.45) };
     if most >= turn { t } else { 1.0 - (1.0 - t) * most / turn }
 }
 
@@ -830,14 +830,14 @@ mod tests {
             assert_eq!([0.0, 0.3, 0.5, 1.0].map(|t| nearer(t, turn.to_radians(), wide, far)), [0.0, 0.3, 0.5, 1.0]);
         }
         // Of wider ones within so many degrees of it; the last is that frame itself.
-        for (turn, far, most) in [(72.1f64, 2.3, 16.1), (140.0, 2.3, 6.5), (52.1, 1.3, 16.1), (77.0, 1.3, 6.5)] {
+        for (turn, far, most) in [(72.1f64, 2.3, 16.1), (140.0, 2.3, 0.0), (52.1, 1.3, 16.1), (77.0, 1.3, 0.0)] {
             let off = |t: f64| (1.0 - nearer(t, turn.to_radians(), wide, far)) * turn;
-            assert!(off(0.0) <= most && off(0.5) < off(0.0) && off(1.0) == 0.0, "{turn}: {}", off(0.0));
+            assert!(off(0.0) <= most + 1e-9 && off(0.5) <= off(0.0) && off(1.0) == 0.0, "{turn}: {}", off(0.0));
         }
         // And from an even turn into that there is no leap: a little wider a turn, a little nearer.
         for k in 0..200 {
             let at = |k: i32| nearer(0.25, f64::from(k).to_radians(), wide, 2.3);
-            assert!(at(k + 1) >= at(k) - 1e-9 && at(k + 1) - at(k) < 0.11, "{k}");
+            assert!(at(k + 1) >= at(k) - 1e-9 && at(k + 1) - at(k) < 0.13, "{k}");
         }
     }
 
