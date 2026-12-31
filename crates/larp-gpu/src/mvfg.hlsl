@@ -711,9 +711,40 @@ groupshared float seen_[SIZES];
     dil[o] = float4(bm, max(bd, 0.0), k);
 }
 #elif PASS == 0 // ---------------- clear: keys and level 0 ----------------
+// How far off, in metres, what a texel of A (or of B) shows is.
+float away_at(bool a, int2 q) { return min(meters(a ? rzA(q) : rzB(q)), 1e4); }
+// An arm held out before the body, and what is in its hand: farther off than the body goes, thin, and beside it. (Taken for
+// scenery it went off with the houses, and a hand with a gun stood in the air by itself.) Not a rail or a post, which go on.
+bool held_out(bool a, int2 q, float z)
+{
+    const float own = away_at(a, q), height = float(q.y) / float(rsz.y);
+    if (z < 0.5 || own < z - 1.0 || own > z + 1.3 || height < 0.15 || height > 0.68)
+        return false;
+    const float metre = 0.58 * float(rsz.x) / own; // (in texels, about)
+    bool thin = true;
+    [unroll] for (int i = -1; i <= 1; i += 2)
+    {
+        const float d = away_at(a, q + int2(0, int(0.32 * metre) * i));
+        thin = thin && (abs(d - own) > 0.12 * own || abs(d - z) < 0.5);
+    }
+    if (!thin)
+        return false;
+    float2 body_ = 0.0, on = 0.0; // to the left and to the right
+    [unroll] for (int k = 0; k < 2; ++k)
+    {
+        const int way = k == 0 ? -1 : 1;
+        [unroll] for (int j = 1; j <= 4; ++j)
+            [unroll] for (int l = 0; l < 2; ++l)
+                body_[k] += abs(away_at(a, q + int2(int(0.27 * metre * j) * way, int(0.3 * metre) * l)) - z) < 0.45 ? 1.0 : 0.0;
+        on[k] = abs(away_at(a, q + int2(int(0.8 * metre) * way, 0)) - own) < 0.12 * own ? 1.0 : 0.0;
+    }
+    return body_.x > 1.0 && on.y == 0.0 || body_.y > 1.0 && on.x == 0.0;
+}
 // A body near the pivot. Exclude horizontal surfaces which go on level to either side.
 bool body(bool a, int2 q, float z)
 {
+    [branch] if (held_out(a, q, z))
+        return true;
     const float d = a ? rzA(q) : rzB(q);
     if (z < 0.5 || abs(meters(d) - z) > min(0.50, z * 0.30))
         return false;
@@ -870,13 +901,14 @@ float2 half_of(int2 o, float2 u, float d, float3 at)
     const float2 span = abs(x.xy / x.z - now.xy / now.z) + abs(y.xy / y.z - now.xy / now.z);
     return clamp(0.25 * span * float2(rsz) + 0.15, 0.75, 4.0);
 }
-// In a flick: whether texel `o` is the player's in A (1) or in B (2), or beside one, whose colour is partly theirs: a dotted line
+// In a flick: whether texel `o` is the player's in A (1) or in B (2), or within two of one, whose colour is partly theirs: a dotted line
 // where they had been.
 bool of_body(int2 o, uint which)
 {
     bool is = false;
-    [unroll] for (int k = 0; k < 5; ++k)
-        is = is || (uint(dil[clamp(o + int2(k == 1 ? 1 : k == 2 ? -1 : 0, k == 3 ? 1 : k == 4 ? -1 : 0), int2(0, 0), int2(rsz) - 1)].z) & which) != 0u;
+    const int2 AT[9] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+    [unroll] for (int k = 0; k < 9; ++k)
+        is = is || (uint(dil[clamp(o + AT[k], int2(0, 0), int2(rsz) - 1)].z) & which) != 0u;
     return is;
 }
 // A's texels. (Whether it went anywhere.)
@@ -1184,6 +1216,20 @@ float4 crisp(float2 q, float2 wide)
         }
     else
         none = false;
+    // (In a flick the player is laid over the picture as in the nearer frame: they are there, not a gap to be filled.)
+    [branch] if ((flags & F_SHOW_B) == 0u && by_depth() && all(rsz == rszA))
+    {
+        const uint which = t < 0.5 ? 1u : 2u;
+        [unroll] for (int k = 0; k < 9; ++k)
+        {
+            const int2 q = clamp(o + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(rsz) - 1);
+            if ((uint(dil[q].z) & which) != 0u)
+            {
+                near_ = max(near_, which == 1u ? rzA(q) : rzB(q));
+                none = false;
+            }
+        }
+    }
     outImg[id.xy] = float4(none ? -max(near_, 1e-6) : near_, 0.0, 0.0, 0.0);
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------

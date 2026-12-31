@@ -116,7 +116,10 @@ impl Counts {
                 add(&mut self.making, took);
                 self.made = Some(to);
             }
-            What::Filled => add(&mut self.filling, ms(from, to)),
+            What::Filled => {
+                crate::betweens::filling_took(ms(from, to));
+                add(&mut self.filling, ms(from, to))
+            }
             What::Matched => add(&mut self.matching, ms(from, to)),
             What::Shown { first } => {
                 if let Some(made) = self.made.take_if(|_| first) {

@@ -1009,7 +1009,7 @@ fn stay_through_reset(anew: bool) {
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
     if anew && ended == Drained::Reached {
-        (p.sets, p.feature, p.car, p.turn, p.edge) = ([None, None, None], None, None, None, None);
+        (p.sets, p.feature, p.car, p.turn, p.edge) = (three(), None, None, None, None);
         *held(&COPIES) = None;
     }
     tracing::info!(?ended, anew, "frame generation: stays as the title makes its targets again");
@@ -1775,6 +1775,10 @@ struct Set {
     free_at: u64,
 }
 
+fn three() -> Vec<Option<Set>> {
+    vec![None, None, None]
+}
+
 /// What a frame that waits in the line is shown from.
 #[derive(Clone)]
 struct Source {
@@ -1807,9 +1811,10 @@ struct Presenting {
     shows: Option<Lane>,
     /// The pictures of the last frame and, with a queue for the presents, of the
     /// ones before ([`Presenting::pictures_for`]).
-    sets: [Option<Set>; 3],
-    /// There was no memory for the third.
+    sets: Vec<Option<Set>>,
+    /// There was no memory for the third, or for one more ([`Presenting::one_more`]).
     no_third: bool,
+    no_fourth: bool,
     /// Which of them is the last frame's.
     at: usize,
     clock: Option<Clock>,
@@ -1901,6 +1906,8 @@ static CALLED_MOST_US: AtomicU64 = AtomicU64::new(0);
 /// The times the graphics queue was told to wait for a picture to be shown (with
 /// the card far behind that is over when it comes to it).
 static HELD_BACK: AtomicU64 = AtomicU64::new(0);
+/// How many sets of pictures there are now, for the log.
+static SETS: AtomicU64 = AtomicU64::new(0);
 
 impl Lane {
     fn new(fence: ID3D12Fence) -> Lane {
@@ -2041,8 +2048,9 @@ impl Presenting {
             window,
             makes,
             shows,
-            sets: [None, None, None],
+            sets: three(),
             no_third: false,
+            no_fourth: false,
             at: 0,
             clock: clock.or_else(|| Clock::new(&host.device, host.graphics_queue())),
             feature: None,
@@ -2595,10 +2603,14 @@ impl Presenting {
             .unzip();
         if let Some(own) = presentqueue::own() {
             let sets = if crate::latecam::wanted() && !self.no_third && running() == Some(Generator::Mvfg) { 3 } else { 2 };
-            self.at = (self.at + 1) % sets;
             if sets == 2 {
-                self.sets[2] = None;
+                self.sets.truncate(2);
+            } else if self.sets.len() < 3 {
+                self.sets.push(None);
             }
+            self.at = (self.at + 1) % self.sets.len();
+            self.one_more(own);
+            SETS.store(self.sets.len() as u64, Relaxed);
             if let Some(set) = &self.sets[self.at]
                 && own.graphics_after_given_back(set.free_at).ok()?
             {
@@ -2676,8 +2688,35 @@ impl Presenting {
         Some(made)
     }
 
-    /// No memory for a set: of a third, the first two are taken in turn again, from the first.
+    /// Where the set whose turn it is is still to be shown, though there are three: a fourth in its place, once, if there is room. Else the
+    /// title's queue waits for the presents' (three times as often where the last picture stays for a gap), and as often as it
+    /// does, a Present call stands for 200 ms. The one that stays does not hold it up either.
+    fn one_more(&mut self, own: &presentqueue::PresentQueue) {
+        let Some(free_at) = self.sets[self.at].as_ref().map(|set| set.free_at) else { return };
+        if own.is_given_back(free_at) {
+            return;
+        }
+        if self.stay.as_ref().is_some_and(|stay| stay.due.last && stay.due.of.free_at == free_at) {
+            self.leave();
+        }
+        // (Only where the card has the room twice over: past its memory every frame takes longer, which costs more than the wait.)
+        let [w, h] = self.window.0.map(u64::from);
+        let count = self.sets[self.at].as_ref().map_or(1, |set| set.pictures.generated.len() as u64 + 2);
+        if self.sets.len() == 3 && !self.no_fourth && crate::cardmem::room().1.is_some_and(|room| room > 2 * 4 * w * h * count) {
+            // (Before the oldest, so that they still take turns by age.)
+            self.sets.insert(self.at, None);
+        }
+    }
+
+    /// No memory for a set: of a third, the first two are taken in turn again, from the first; of a fourth, the three.
     fn without_third(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+        if self.sets.len() == 4 {
+            tracing::info!("frame generation: no memory for a fourth set of pictures");
+            self.no_fourth = true;
+            self.sets.remove(self.at);
+            self.at = (self.at + 2) % 3;
+            return self.pictures_for(size, format, count, over);
+        }
         if self.at != 2 {
             return None;
         }
@@ -3964,7 +4003,7 @@ pub(crate) fn before_resize() -> bool {
             Some(shows) if keep().lanes => shows.empty(),
             shows => *shows = None,
         }
-        p.sets = [None, None, None];
+        p.sets = three();
     }
     ended != Drained::TimedOut
 }
@@ -4004,10 +4043,12 @@ fn shown_pacing(clock: &mut Clock) {
     let (making, waited, own_waited) = (mean(taken.making), mean(taken.waited), mean(taken.waited_later));
     if taken.filling.2 != 0 {
         tracing::info!(
-            "turning: keeping frames and filling from them took {:.2} ms of the card a frame of the title's and {:.2} for their light, of {:.1} ms for generating",
+            "turning: keeping frames and filling from them took {:.2} ms of the card a frame of the title's and {:.2} for their light, of {:.1} ms for generating; looked for in {} frames, {} sets of pictures",
             taken.filling.0 / f64::from(taken.making.2.max(1)),
             taken.matching.0 / f64::from(taken.making.2.max(1)),
-            making.0
+            making.0,
+            betweens::looked_in(),
+            SETS.load(Relaxed)
         );
     }
     let late = LATE.load(Relaxed);
@@ -4246,7 +4287,7 @@ mod queue_tests {
             );
             behind.push(late);
             p.shows = None;
-            p.sets = [None, None, None];
+            p.sets = three();
         }
         assert_eq!(behind[0], 40);
         assert!(behind[1] < 4, "{behind:?}");
@@ -4350,7 +4391,7 @@ mod queue_tests {
         assert!(queue.drained(Duration::from_secs(5)));
         // Another count: the queue stays the one it was made on.
         p.shows = None;
-        p.sets = [None, None, None];
+        p.sets = three();
         // SAFETY: as above.
         unsafe { swap_chain.ResizeBuffers(2, WINDOW[0], WINDOW[1], format, DXGI_SWAP_CHAIN_FLAG(0)) }.expect("resized");
         p.pictures_for(SIZE, format, 1, &[]).expect("pictures");

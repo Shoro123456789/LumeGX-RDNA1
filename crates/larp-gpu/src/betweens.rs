@@ -219,7 +219,7 @@ impl Views {
         let [x, y, z] = self.around.map(|v| v as f32);
         let back = self.ends.get(k).copied().flatten().and_then(|end| Some(crate::mvfg::mul(&crate::mvfg::inverse(&m)?, &end)));
         let ways: Vec<_> = back.map_or_else(Vec::new, |back| {
-            self.seen.iter().take(crate::seen::SEEN).map(|(plate, way)| (plate.clone(), crate::mvfg::mul(&back, way))).collect()
+            self.seen.iter().take(looked_in()).map(|(plate, way)| (plate.clone(), crate::mvfg::mul(&back, way))).collect()
         });
         let fills = crate::seen::fills() && !ways.is_empty();
         let ends = if fills {
@@ -268,7 +268,30 @@ impl Views {
     /// The ways from the frames kept to picture `k` as it is made, for what is far away.
     pub(crate) fn to_made(&self, k: usize) -> Vec<M4> {
         let Some(end) = self.ends.get(k).copied().flatten() else { return Vec::new() };
-        self.seen.iter().take(crate::seen::SEEN).filter_map(|(_, way)| crate::seen::within(&crate::mvfg::mul(&end, way))).collect()
+        self.seen.iter().take(looked_in()).filter_map(|(_, way)| crate::seen::within(&crate::mvfg::mul(&end, way))).collect()
+    }
+}
+
+/// In how many of the frames kept what a picture lacks is looked for, and what that takes of late, in microseconds. In a heavy
+/// scene, where the card is late with the pictures already, in the newest alone: the older ones seldom have what those lack.
+static LOOKED_IN: AtomicU32 = AtomicU32::new(crate::seen::SEEN as u32);
+static TAKES_US: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn looked_in() -> usize {
+    LOOKED_IN.load(Relaxed) as usize
+}
+/// What keeping and filling took of the card in a frame of the title's, ms.
+pub(crate) fn filling_took(ms: f64) {
+    let us = (ms.clamp(0.0, 50.0) * 1000.0) as u32;
+    let mean = (TAKES_US.load(Relaxed) * 3 + us) / 4;
+    TAKES_US.store(mean, Relaxed);
+    LOOKED_IN.store(looked_in_by(looked_in() as u32, mean), Relaxed);
+}
+fn looked_in_by(now: u32, mean_us: u32) -> u32 {
+    const LEAST: u32 = 3;
+    match mean_us {
+        1300.. => (now - 1).max(LEAST),
+        0..600 => (now + 1).min(crate::seen::SEEN as u32),
+        _ => now,
     }
 }
 
@@ -770,8 +793,54 @@ float4 filled(float4 pos : SV_Position) : SV_Target
     const float4 in_ = float4(pos.xy, size - pos.xy) - float4(ends[0].x + ends[0].y * pos.y, ends[1].x + ends[1].y * pos.x, ends[0].z + ends[0].w * pos.y, ends[1].z + ends[1].w * pos.x);
     const bool edge = any(in_ < 6.0);
     const float on = edge ? saturate(2.0 * none) : saturate(2.5 * none - 0.75);
-    if (on <= 0.0 || !edge && (seen_ & 512u) == 0u || !seen_there(u, edge ? 0.0 : 0.6 * min(meters(deep), 1e4), there))
+    if (on <= 0.0 || !edge && (seen_ & 512u) == 0u)
         discard;
+    // What no frame ever showed (in a flick, what goes behind the player as it comes into the picture): from what is on both
+    // sides of the gap, the one into the other. (As MVFG had it, mirrored piece by piece, it stood there as combs and slabs.)
+    float2 at_ = u;
+    float share = 1.0;
+    float4 sum_ = 0.0;
+    [loop] for (int side = 0; side < (edge ? 1 : 3); ++side)
+    {
+        [branch] if (side != 0)
+        {
+            const float way_ = side == 1 ? -1.0 : 1.0;
+            bool is = false;
+            float step_ = 0.0;
+            [loop] for (int n = 1; n <= 24 && !is; ++n)
+            {
+                step_ = way_ * 0.012 * float(n);
+                const float x = u.x + step_;
+                if (x <= 0.0 || x >= 1.0)
+                    break;
+                is = depths.Load(int3(int2(float2(x, u.y) * float2(w, h)), 0)).x >= 0.0;
+            }
+            if (!is)
+                continue;
+            // (To the pixel: else it steps along the gap, and is a comb again.)
+            float none_ = step_ - way_ * 0.012;
+            [loop] for (int l = 0; l < 4; ++l)
+            {
+                const float mid = 0.5 * (none_ + step_);
+                if (depths.Load(int3(int2(float2(u.x + mid, u.y) * float2(w, h)), 0)).x >= 0.0)
+                    step_ = mid;
+                else
+                    none_ = mid;
+            }
+            at_ = float2(u.x + step_ + way_ * 0.006, u.y);
+            share = 1.0 / abs(step_);
+        }
+        // (Not the player themselves, where the gap is beside them.)
+        if (seen_there(at_, edge && side == 0 ? 0.0 : 0.6 * min(meters(deep), 1e4), there))
+        {
+            sum_ += float4(there.rgb, 1.0) * share;
+            if (side == 0)
+                break;
+        }
+    }
+    if (sum_.a <= 0.0)
+        discard;
+    there = sum_ / sum_.a;
     return float4(there.rgb, on);
 }
 // How much brighter a frame kept would be in the light of now, by what both show, on a grid. This first sums over a few places of
@@ -1428,6 +1497,14 @@ mod tests {
     }
 
     /// What is far away goes across the picture as the camera turns, and what the camera goes round does not.
+    #[test]
+    fn a_dear_search_is_in_fewer_frames() {
+        let after = |mut n: u32, us: u32| { for _ in 0..20 { n = looked_in_by(n, us) } n };
+        assert_eq!(after(8, 2500), 3);
+        assert_eq!(after(3, 200), 8);
+        assert_eq!(after(5, 900), 5);
+    }
+
     #[test]
     fn a_picture_turns_about_what_the_camera_goes_round() {
         let (sx, sy, near) = (1.19f64, 2.12f64, 0.1f64);
